@@ -1,0 +1,8 @@
+[package]
+name="janus-cli"
+version="0.1.0"
+edition="2021"
+[dependencies]
+janus={path="../../crates/janus"}
+clap={version="4",features=["derive"]}
+serde_yaml="0.9"

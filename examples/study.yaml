@@ -1,0 +1,9 @@
+schema_version: "1"
+name: fictional_event_cohort
+unit: episode
+variables:
+  - {name: exposure, kind: boolean}
+  - {name: outcome, kind: boolean}
+index: exposure
+eligibility: []
+follow_up_days: 365

@@ -1,0 +1,7 @@
+schema_version: "1"
+events:
+  - {patient_id: P001, episode_id: E001, id: EVT001, variable: exposure, value: "true", event_day: 0, recording_day: 0, provenance: fictional_fixture}
+  - {patient_id: P001, episode_id: E001, id: EVT002, variable: outcome, value: "false", event_day: 365, recording_day: 365, provenance: fictional_fixture}
+  - {patient_id: P001, episode_id: E002, id: EVT003, variable: exposure, value: "true", event_day: 400, recording_day: 400, provenance: fictional_fixture}
+  - {patient_id: P001, episode_id: E002, id: EVT004, variable: outcome, missing: "not_recorded", event_day: 410, recording_day: 410, provenance: fictional_fixture}
+  - {patient_id: P002, episode_id: E003, id: EVT005, variable: outcome, value: "true", event_day: 0, recording_day: 0, provenance: fictional_fixture}
