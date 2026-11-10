@@ -1,3 +1,4 @@
+use janus::Fixture;
 use std::{fs, path::Path, process::Command};
 
 fn cli(args: &[&str]) -> bool {
@@ -7,6 +8,679 @@ fn cli(args: &[&str]) -> bool {
         .unwrap()
         .status
         .success()
+}
+
+#[test]
+fn uncertainty_workflow_replays_and_rejects_invalid_configuration() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = std::env::temp_dir().join(format!("janus-uncertainty-test-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let study = root.join("examples/study.yaml");
+    let split = dir.join("split");
+    let generated = dir.join("generated");
+    assert!(cli(&[
+        "split",
+        study.to_str().unwrap(),
+        root.join("examples/fixture.yaml").to_str().unwrap(),
+        root.join("examples/split-for-fit.yaml").to_str().unwrap(),
+        split.to_str().unwrap()
+    ]));
+    assert!(cli(&[
+        "generate",
+        study.to_str().unwrap(),
+        root.join("examples/generator.yaml").to_str().unwrap(),
+        generated.to_str().unwrap()
+    ]));
+    for name in ["a", "b"] {
+        assert!(cli(&[
+            "evaluate",
+            study.to_str().unwrap(),
+            generated.join("fixture.yaml").to_str().unwrap(),
+            split.join("holdout.yaml").to_str().unwrap(),
+            root.join("examples/evaluation-uncertainty.yaml")
+                .to_str()
+                .unwrap(),
+            dir.join(name).to_str().unwrap(),
+            "--split-manifest",
+            split.join("manifest.yaml").to_str().unwrap()
+        ]));
+    }
+    for name in ["evaluation.yaml", "manifest.yaml"] {
+        assert_eq!(
+            fs::read(dir.join("a").join(name)).unwrap(),
+            fs::read(dir.join("b").join(name)).unwrap()
+        );
+    }
+    let report: serde_yaml::Value =
+        serde_yaml::from_slice(&fs::read(dir.join("a/evaluation.yaml")).unwrap()).unwrap();
+    assert_eq!(
+        report["uncertainty"]["configuration"]["replicates"].as_u64(),
+        Some(1000)
+    );
+    assert!(
+        report["pairs"]["severity_outcome"]["categories"][0]["comparison"]["uncertainty"]
+            .is_mapping()
+    );
+    let manifest: serde_yaml::Value =
+        serde_yaml::from_slice(&fs::read(dir.join("a/manifest.yaml")).unwrap()).unwrap();
+    assert!(manifest["uncertainty"]["method"]
+        .as_str()
+        .unwrap()
+        .contains("patient-level"));
+    let invalid = dir.join("invalid.yaml");
+    fs::write(
+        &invalid,
+        "schema_version: '1'\nuncertainty: {seed: 1, replicates: 0, confidence_level: 0.95}\n",
+    )
+    .unwrap();
+    let rejected = dir.join("rejected");
+    assert!(!cli(&[
+        "evaluate",
+        study.to_str().unwrap(),
+        generated.join("fixture.yaml").to_str().unwrap(),
+        split.join("holdout.yaml").to_str().unwrap(),
+        invalid.to_str().unwrap(),
+        rejected.to_str().unwrap()
+    ]));
+    assert!(!rejected.exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn evidence_workflow_replays_and_checks_registry_identity() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = std::env::temp_dir().join(format!("janus-evidence-test-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let study = root.join("examples/study-evidence.yaml");
+    let generator = root.join("examples/generator-repeated-evidence.yaml");
+    let registry = root.join("examples/evidence.yaml");
+    let split = dir.join("split");
+    let fitted = dir.join("fit");
+    let generated = dir.join("generated");
+    let s = study.to_str().unwrap();
+    let g = generator.to_str().unwrap();
+    let r = registry.to_str().unwrap();
+    for name in ["generated", "replay"] {
+        assert!(cli(&[
+            "generate",
+            s,
+            g,
+            dir.join(name).to_str().unwrap(),
+            "--evidence-registry",
+            r
+        ]));
+    }
+    for file in ["fixture.yaml", "manifest.yaml"] {
+        assert_eq!(
+            fs::read(generated.join(file)).unwrap(),
+            fs::read(dir.join("replay").join(file)).unwrap()
+        );
+    }
+    assert!(cli(&[
+        "split",
+        s,
+        root.join("examples/fixture.yaml").to_str().unwrap(),
+        root.join("examples/split-for-fit.yaml").to_str().unwrap(),
+        split.to_str().unwrap(),
+        "--evidence-registry",
+        r
+    ]));
+    assert!(cli(&[
+        "fit",
+        s,
+        split.join("development.yaml").to_str().unwrap(),
+        root.join("examples/fit.yaml").to_str().unwrap(),
+        fitted.to_str().unwrap(),
+        "--evidence-registry",
+        r,
+        "--split-manifest",
+        split.join("manifest.yaml").to_str().unwrap()
+    ]));
+    let eval = dir.join("evaluation");
+    assert!(cli(&[
+        "evaluate",
+        s,
+        generated.join("fixture.yaml").to_str().unwrap(),
+        split.join("holdout.yaml").to_str().unwrap(),
+        root.join("examples/evaluation.yaml").to_str().unwrap(),
+        eval.to_str().unwrap(),
+        "--evidence-registry",
+        r,
+        "--split-manifest",
+        split.join("manifest.yaml").to_str().unwrap(),
+        "--synthetic-manifest",
+        generated.join("manifest.yaml").to_str().unwrap()
+    ]));
+    let manifest = |path: &Path| -> serde_yaml::Value {
+        serde_yaml::from_slice(&fs::read(path).unwrap()).unwrap()
+    };
+    let gen_manifest = manifest(&generated.join("manifest.yaml"));
+    let fp = &gen_manifest["evidence"]["registry_fingerprint"];
+    for path in [
+        split.join("manifest.yaml"),
+        fitted.join("manifest.yaml"),
+        eval.join("manifest.yaml"),
+    ] {
+        assert_eq!(&manifest(&path)["evidence"]["registry_fingerprint"], fp);
+    }
+    assert_eq!(
+        manifest(&eval.join("manifest.yaml"))["evidence"]["referenced_ids"]
+            .as_sequence()
+            .unwrap()
+            .len(),
+        5
+    );
+    let changed = dir.join("changed.yaml");
+    fs::write(
+        &changed,
+        fs::read_to_string(&registry).unwrap().replace(
+            "Illustrative protocol duration.",
+            "Changed fictional duration rationale.",
+        ),
+    )
+    .unwrap();
+    assert!(cli(&[
+        "generate",
+        s,
+        g,
+        dir.join("changed-generated").to_str().unwrap(),
+        "--evidence-registry",
+        changed.to_str().unwrap()
+    ]));
+    assert_eq!(
+        fs::read(generated.join("fixture.yaml")).unwrap(),
+        fs::read(dir.join("changed-generated/fixture.yaml")).unwrap()
+    );
+    assert_ne!(
+        &manifest(&dir.join("changed-generated/manifest.yaml"))["evidence"]["registry_fingerprint"],
+        fp
+    );
+    let dangling = dir.join("dangling.yaml");
+    fs::write(
+        &dangling,
+        fs::read_to_string(&registry).unwrap().replace(
+            "generator.repeated.outcome.count",
+            "generator.repeated.unknown.count",
+        ),
+    )
+    .unwrap();
+    let rejected = dir.join("rejected");
+    assert!(!cli(&[
+        "generate",
+        s,
+        g,
+        rejected.to_str().unwrap(),
+        "--evidence-registry",
+        dangling.to_str().unwrap()
+    ]));
+    assert!(!rejected.exists());
+    assert!(cli(&[
+        "generate",
+        s,
+        fitted.join("generator.yaml").to_str().unwrap(),
+        dir.join("fitted-generated").to_str().unwrap(),
+        "--evidence-registry",
+        r
+    ]));
+    let mismatched_eval = dir.join("mismatched-evaluation");
+    assert!(!cli(&[
+        "evaluate",
+        s,
+        generated.join("fixture.yaml").to_str().unwrap(),
+        split.join("holdout.yaml").to_str().unwrap(),
+        root.join("examples/evaluation.yaml").to_str().unwrap(),
+        mismatched_eval.to_str().unwrap(),
+        "--evidence-registry",
+        changed.to_str().unwrap(),
+        "--split-manifest",
+        split.join("manifest.yaml").to_str().unwrap(),
+        "--synthetic-manifest",
+        generated.join("manifest.yaml").to_str().unwrap()
+    ]));
+    assert!(!mismatched_eval.exists());
+    for (name, registry_arg) in [("missing", None), ("changed-fit", Some(changed.as_path()))] {
+        let output = dir.join(name);
+        let mut args = vec![
+            "generate".to_string(),
+            s.to_string(),
+            fitted.join("generator.yaml").to_str().unwrap().to_owned(),
+            output.to_str().unwrap().to_owned(),
+        ];
+        if let Some(path) = registry_arg {
+            args.push("--evidence-registry".into());
+            args.push(path.to_str().unwrap().into());
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        assert!(!cli(&args));
+        assert!(!output.exists());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn longitudinal_workflow_replays() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = std::env::temp_dir().join(format!("janus-longitudinal-test-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let study = root.join("examples/study.yaml");
+    let split = dir.join("split");
+    let generated = dir.join("generated");
+    assert!(cli(&[
+        "split",
+        study.to_str().unwrap(),
+        root.join("examples/fixture-longitudinal.yaml")
+            .to_str()
+            .unwrap(),
+        root.join("examples/split-for-fit.yaml").to_str().unwrap(),
+        split.to_str().unwrap()
+    ]));
+    assert!(cli(&[
+        "generate",
+        study.to_str().unwrap(),
+        root.join("examples/generator-repeated-zero.yaml")
+            .to_str()
+            .unwrap(),
+        dir.join("timed-gen").to_str().unwrap()
+    ]));
+    assert!(cli(&[
+        "evaluate",
+        study.to_str().unwrap(),
+        dir.join("timed-gen/fixture.yaml").to_str().unwrap(),
+        split.join("holdout.yaml").to_str().unwrap(),
+        root.join("examples/evaluation-longitudinal.yaml")
+            .to_str()
+            .unwrap(),
+        dir.join("timed-eval").to_str().unwrap(),
+        "--split-manifest",
+        split.join("manifest.yaml").to_str().unwrap()
+    ]));
+    assert!(cli(&[
+        "generate",
+        study.to_str().unwrap(),
+        root.join("examples/generator.yaml").to_str().unwrap(),
+        generated.to_str().unwrap()
+    ]));
+    for name in ["a", "b"] {
+        assert!(cli(&[
+            "evaluate",
+            study.to_str().unwrap(),
+            generated.join("fixture.yaml").to_str().unwrap(),
+            split.join("holdout.yaml").to_str().unwrap(),
+            root.join("examples/evaluation-longitudinal.yaml")
+                .to_str()
+                .unwrap(),
+            dir.join(name).to_str().unwrap(),
+            "--split-manifest",
+            split.join("manifest.yaml").to_str().unwrap()
+        ]));
+    }
+    for file in ["evaluation.yaml", "manifest.yaml"] {
+        assert_eq!(
+            fs::read(dir.join("a").join(file)).unwrap(),
+            fs::read(dir.join("b").join(file)).unwrap()
+        );
+    }
+    let report: serde_yaml::Value =
+        serde_yaml::from_slice(&fs::read(dir.join("a/evaluation.yaml")).unwrap()).unwrap();
+    assert!(report["longitudinal"]["variable_counts"]["outcome"].is_mapping());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn repeated_event_generator_replays_and_evaluates() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = std::env::temp_dir().join(format!("janus-repeated-test-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let study = root.join("examples/study.yaml");
+    let split = dir.join("split");
+    assert!(cli(&[
+        "split",
+        study.to_str().unwrap(),
+        root.join("examples/fixture-longitudinal.yaml")
+            .to_str()
+            .unwrap(),
+        root.join("examples/split-for-fit.yaml").to_str().unwrap(),
+        split.to_str().unwrap()
+    ]));
+    assert!(cli(&[
+        "generate",
+        study.to_str().unwrap(),
+        root.join("examples/generator-repeated-zero.yaml")
+            .to_str()
+            .unwrap(),
+        dir.join("timed-gen").to_str().unwrap()
+    ]));
+    assert!(cli(&[
+        "evaluate",
+        study.to_str().unwrap(),
+        dir.join("timed-gen/fixture.yaml").to_str().unwrap(),
+        split.join("holdout.yaml").to_str().unwrap(),
+        root.join("examples/evaluation-longitudinal.yaml")
+            .to_str()
+            .unwrap(),
+        dir.join("timed-eval").to_str().unwrap(),
+        "--split-manifest",
+        split.join("manifest.yaml").to_str().unwrap()
+    ]));
+    for name in ["a", "b"] {
+        assert!(cli(&[
+            "generate",
+            study.to_str().unwrap(),
+            root.join("examples/generator-repeated.yaml")
+                .to_str()
+                .unwrap(),
+            dir.join(format!("{name}-gen")).to_str().unwrap()
+        ]));
+        assert!(cli(&[
+            "evaluate",
+            study.to_str().unwrap(),
+            dir.join(format!("{name}-gen/fixture.yaml"))
+                .to_str()
+                .unwrap(),
+            split.join("holdout.yaml").to_str().unwrap(),
+            root.join("examples/evaluation-longitudinal.yaml")
+                .to_str()
+                .unwrap(),
+            dir.join(format!("{name}-eval")).to_str().unwrap(),
+            "--split-manifest",
+            split.join("manifest.yaml").to_str().unwrap()
+        ]));
+    }
+    for name in ["fixture.yaml", "manifest.yaml"] {
+        assert_eq!(
+            fs::read(dir.join("a-gen").join(name)).unwrap(),
+            fs::read(dir.join("b-gen").join(name)).unwrap()
+        );
+    }
+    let fixture: Fixture =
+        serde_yaml::from_slice(&fs::read(dir.join("a-gen/fixture.yaml")).unwrap()).unwrap();
+    assert_eq!(fixture.observations.len(), 100);
+    assert!(fixture
+        .events
+        .iter()
+        .filter(|e| e.variable == "outcome")
+        .all(|e| (0..=365).contains(&e.event_day) && e.recording_day == e.event_day));
+    let mut counts = std::collections::BTreeMap::new();
+    let mut previous: std::collections::BTreeMap<String, (i64, String)> =
+        std::collections::BTreeMap::new();
+    let mut ids = std::collections::HashSet::new();
+    for event in fixture.events.iter().filter(|e| e.variable == "outcome") {
+        *counts.entry(event.episode_id.clone()).or_insert(0usize) += 1;
+        assert!(ids.insert(event.id.clone()));
+        if let Some((day, id)) = previous.get(&event.episode_id) {
+            assert!((*day, id.as_str()) <= (event.event_day, event.id.as_str()));
+        }
+        previous.insert(
+            event.episode_id.clone(),
+            (event.event_day, event.id.clone()),
+        );
+    }
+    assert!(counts.values().all(|count| [0, 1, 100].contains(count)));
+    let report: serde_yaml::Value =
+        serde_yaml::from_slice(&fs::read(dir.join("a-eval/evaluation.yaml")).unwrap()).unwrap();
+    assert!(report["longitudinal"]["event_count_distributions"]["outcome"].is_mapping());
+    let shifted: serde_yaml::Value =
+        serde_yaml::from_slice(&fs::read(dir.join("timed-eval/evaluation.yaml")).unwrap()).unwrap();
+    assert_ne!(
+        report["longitudinal"]["variable_days"]["outcome"],
+        shifted["longitudinal"]["variable_days"]["outcome"]
+    );
+    let manifest: serde_yaml::Value =
+        serde_yaml::from_slice(&fs::read(dir.join("a-eval/manifest.yaml")).unwrap()).unwrap();
+    assert_eq!(
+        manifest["holdout_provenance"],
+        "reference matched recorded holdout fixture fingerprint"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn outcome_timing_workflow_replays() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = std::env::temp_dir().join(format!("janus-timing-test-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let study = root.join("examples/study.yaml");
+    for name in ["a", "b"] {
+        let split = dir.join(format!("{name}-split"));
+        let fit = dir.join(format!("{name}-fit"));
+        let generated = dir.join(format!("{name}-generated"));
+        let eval = dir.join(format!("{name}-eval"));
+        assert!(cli(&[
+            "split",
+            study.to_str().unwrap(),
+            root.join("examples/fixture-conditional.yaml")
+                .to_str()
+                .unwrap(),
+            root.join("examples/split-for-fit.yaml").to_str().unwrap(),
+            split.to_str().unwrap()
+        ]));
+        assert!(cli(&[
+            "fit",
+            study.to_str().unwrap(),
+            split.join("development.yaml").to_str().unwrap(),
+            root.join("examples/fit-timing.yaml").to_str().unwrap(),
+            fit.to_str().unwrap()
+        ]));
+        assert!(cli(&[
+            "generate",
+            study.to_str().unwrap(),
+            fit.join("generator.yaml").to_str().unwrap(),
+            generated.to_str().unwrap()
+        ]));
+        assert!(cli(&[
+            "evaluate",
+            study.to_str().unwrap(),
+            generated.join("fixture.yaml").to_str().unwrap(),
+            split.join("holdout.yaml").to_str().unwrap(),
+            root.join("examples/evaluation-timing.yaml")
+                .to_str()
+                .unwrap(),
+            eval.to_str().unwrap(),
+            "--split-manifest",
+            split.join("manifest.yaml").to_str().unwrap()
+        ]));
+        let report: serde_yaml::Value =
+            serde_yaml::from_slice(&fs::read(eval.join("evaluation.yaml")).unwrap()).unwrap();
+        assert!(
+            report["outcome_timing"]["synthetic"]["observed"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+    }
+    for (stage, files) in [
+        (
+            "split",
+            vec!["development.yaml", "holdout.yaml", "manifest.yaml"],
+        ),
+        ("fit", vec!["generator.yaml", "manifest.yaml"]),
+        (
+            "generated",
+            vec!["fixture.yaml", "cohort.yaml", "manifest.yaml"],
+        ),
+        ("eval", vec!["evaluation.yaml", "manifest.yaml"]),
+    ] {
+        for file in files {
+            assert_eq!(
+                fs::read(dir.join(format!("a-{stage}")).join(file)).unwrap(),
+                fs::read(dir.join(format!("b-{stage}")).join(file)).unwrap()
+            );
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn fitting_artifacts_repeat_and_generator_is_accepted() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = std::env::temp_dir().join(format!("janus-fit-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let study = root.join("examples/study.yaml");
+    let fixture = root.join("examples/fixture.yaml");
+    let fit_config = root.join("examples/fit.yaml");
+    let split = dir.join("split");
+    let usable_split_config = dir.join("split-config.yaml");
+    fs::write(
+        &usable_split_config,
+        "schema_version: '1'\nseed: 5\ndevelopment_proportion: 0.5\n",
+    )
+    .unwrap();
+    assert!(cli(&[
+        "split",
+        study.to_str().unwrap(),
+        fixture.to_str().unwrap(),
+        usable_split_config.to_str().unwrap(),
+        split.to_str().unwrap()
+    ]));
+    let first = dir.join("fit-a");
+    let second = dir.join("fit-b");
+    let run_fit = |output: &Path| {
+        let development = split.join("development.yaml");
+        cli(&[
+            "fit",
+            study.to_str().unwrap(),
+            development.to_str().unwrap(),
+            fit_config.to_str().unwrap(),
+            output.to_str().unwrap(),
+        ])
+    };
+    assert!(run_fit(&first));
+    assert!(run_fit(&second));
+    assert!(!run_fit(&first));
+    for name in ["generator.yaml", "manifest.yaml"] {
+        assert_eq!(
+            fs::read(first.join(name)).unwrap(),
+            fs::read(second.join(name)).unwrap()
+        );
+    }
+    let synthetic = dir.join("synthetic");
+    assert!(cli(&[
+        "generate",
+        study.to_str().unwrap(),
+        first.join("generator.yaml").to_str().unwrap(),
+        synthetic.to_str().unwrap()
+    ]));
+    assert!(cli(&[
+        "validate",
+        study.to_str().unwrap(),
+        synthetic.join("fixture.yaml").to_str().unwrap()
+    ]));
+    let evaluation = root.join("examples/evaluation.yaml");
+    let evaluation_out = dir.join("evaluation");
+    assert!(cli(&[
+        "evaluate",
+        study.to_str().unwrap(),
+        synthetic.join("fixture.yaml").to_str().unwrap(),
+        split.join("holdout.yaml").to_str().unwrap(),
+        evaluation.to_str().unwrap(),
+        evaluation_out.to_str().unwrap(),
+        "--split-manifest",
+        split.join("manifest.yaml").to_str().unwrap()
+    ]));
+    let report: serde_yaml::Value =
+        serde_yaml::from_slice(&fs::read(evaluation_out.join("evaluation.yaml")).unwrap()).unwrap();
+    assert!(report["temporal"]["synthetic"]["variables"].is_mapping());
+    let malformed = dir.join("malformed.yaml");
+    fs::write(&malformed, "schema_version: [\n").unwrap();
+    let bad = dir.join("bad-fit");
+    assert!(!cli(&[
+        "fit",
+        study.to_str().unwrap(),
+        split.join("development.yaml").to_str().unwrap(),
+        malformed.to_str().unwrap(),
+        bad.to_str().unwrap()
+    ]));
+    assert!(!bad.exists());
+    assert!(!dir.join("bad-fit.janus-staging").exists());
+    for (name, event_day, recording_day) in [
+        ("early-recording", "1", "0"),
+        ("overflow", "9223372036854775807", "9223372036854775807"),
+    ] {
+        let config = dir.join(format!("{name}.yaml"));
+        fs::write(&config, format!("schema_version: '1'\nseed: 1\nepisode_count: 2\nevent_day: {event_day}\nrecording_day: {recording_day}\n")).unwrap();
+        let output = dir.join(name);
+        assert!(!cli(&[
+            "fit",
+            study.to_str().unwrap(),
+            split.join("development.yaml").to_str().unwrap(),
+            config.to_str().unwrap(),
+            output.to_str().unwrap()
+        ]));
+        assert!(!output.exists());
+        assert!(!dir.join(format!("{name}.janus-staging")).exists());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn evaluation_artifacts_repeat_and_reject_invalid_inputs() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let study = root.join("examples/study.yaml");
+    let synthetic = root.join("examples/fixture.yaml");
+    let reference = root.join("examples/reference.yaml");
+    let config = root.join("examples/evaluation.yaml");
+    let dir = std::env::temp_dir().join(format!("janus-evaluation-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let first = dir.join("first");
+    let second = dir.join("second");
+    let run = |reference: &Path, config: &Path, output: &Path| {
+        cli(&[
+            "evaluate",
+            study.to_str().unwrap(),
+            synthetic.to_str().unwrap(),
+            reference.to_str().unwrap(),
+            config.to_str().unwrap(),
+            output.to_str().unwrap(),
+        ])
+    };
+    assert!(run(&reference, &config, &first));
+    assert!(!run(&reference, &config, &first));
+    assert!(run(&reference, &config, &second));
+    let manifest: serde_yaml::Value =
+        serde_yaml::from_slice(&fs::read(first.join("manifest.yaml")).unwrap()).unwrap();
+    let names = ["evaluation.yaml", "manifest.yaml"];
+    assert_eq!(
+        manifest["artifacts"].as_sequence().unwrap().len(),
+        names.len()
+    );
+    assert_eq!(fs::read_dir(&first).unwrap().count(), names.len());
+    for name in names {
+        assert!(manifest["artifacts"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some(name)));
+        assert_eq!(
+            fs::read(first.join(name)).unwrap(),
+            fs::read(second.join(name)).unwrap()
+        );
+    }
+    let malformed = dir.join("malformed.yaml");
+    fs::write(&malformed, "schema_version: [\n").unwrap();
+    let invalid = dir.join("invalid.yaml");
+    fs::write(
+        &invalid,
+        "schema_version: '1'\njoint: {exposure: exposure, outcome: unknown}\n",
+    )
+    .unwrap();
+    let invalid_temporal = dir.join("invalid-temporal.yaml");
+    fs::write(
+        &invalid_temporal,
+        "schema_version: '1'\ntemporal:\n  windows:\n    - {name: bad, start_day: 4, end_day: 3}\n",
+    )
+    .unwrap();
+    for (r, c, name) in [
+        (&malformed, &config, "bad-reference"),
+        (&reference, &malformed, "bad-config"),
+        (&reference, &invalid, "invalid-selection"),
+        (&reference, &invalid_temporal, "invalid-temporal"),
+    ] {
+        let output = dir.join(name);
+        assert!(!run(r, c, &output));
+        assert!(!output.exists());
+        assert!(!dir.join(format!("{name}.janus-staging")).exists());
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -72,4 +746,504 @@ fn artifacts_are_complete_repeatable_and_invalid_inputs_leave_no_output() {
     ]));
     assert!(!output.exists());
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn generated_artifacts_are_repeatable_and_invalid_configs_leave_no_output() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let example_study = root.join("examples/study.yaml");
+    let generator = root.join("examples/generator.yaml");
+    let dir = std::env::temp_dir().join(format!("janus-generated-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let study = dir.join("input-study.yaml");
+    fs::copy(example_study, &study).unwrap();
+    let study = study.to_str().unwrap();
+    let generator = generator.to_str().unwrap();
+    let first = dir.join("first");
+    let second = dir.join("second");
+    for output in [&first, &second] {
+        assert!(cli(&[
+            "generate",
+            study,
+            generator,
+            output.to_str().unwrap()
+        ]));
+    }
+    assert!(!cli(&[
+        "generate",
+        study,
+        generator,
+        first.to_str().unwrap()
+    ]));
+    assert!(cli(&[
+        "validate",
+        study,
+        first.join("fixture.yaml").to_str().unwrap()
+    ]));
+    let manifest: serde_yaml::Value =
+        serde_yaml::from_slice(&fs::read(first.join("manifest.yaml")).unwrap()).unwrap();
+    let names = [
+        "study.yaml",
+        "fixture.yaml",
+        "cohort.yaml",
+        "exclusions.yaml",
+        "summary.yaml",
+        "integrity.yaml",
+        "diagnostics.yaml",
+        "manifest.yaml",
+    ];
+    let listed = manifest["artifacts"].as_sequence().unwrap();
+    assert_eq!(listed.len(), names.len());
+    assert_eq!(fs::read_dir(&first).unwrap().count(), names.len());
+    for name in names {
+        assert!(listed.iter().any(|v| v.as_str() == Some(name)));
+        assert_eq!(
+            fs::read(first.join(name)).unwrap(),
+            fs::read(second.join(name)).unwrap()
+        );
+    }
+    assert_eq!(
+        manifest["generator"]["configuration"]["seed"].as_u64(),
+        Some(42)
+    );
+    assert!(manifest["generator"]["rng"]
+        .as_str()
+        .unwrap()
+        .contains("SplitMix64"));
+    assert!(!manifest["generator"]["software_version"]
+        .as_str()
+        .unwrap()
+        .is_empty());
+    let saved_study: serde_yaml::Value =
+        serde_yaml::from_slice(&fs::read(first.join("study.yaml")).unwrap()).unwrap();
+    let input_study: serde_yaml::Value = serde_yaml::from_slice(&fs::read(study).unwrap()).unwrap();
+    assert_eq!(saved_study, input_study);
+    fs::write(study, "changed after generation").unwrap();
+    let replay_config = dir.join("replay-generator.yaml");
+    fs::write(
+        &replay_config,
+        serde_yaml::to_string(&manifest["generator"]["configuration"]).unwrap(),
+    )
+    .unwrap();
+    let replay = dir.join("replay");
+    assert!(cli(&[
+        "generate",
+        first.join("study.yaml").to_str().unwrap(),
+        replay_config.to_str().unwrap(),
+        replay.to_str().unwrap(),
+    ]));
+    for name in names {
+        assert_eq!(
+            fs::read(first.join(name)).unwrap(),
+            fs::read(replay.join(name)).unwrap()
+        );
+    }
+    fs::write(study, serde_yaml::to_string(&input_study).unwrap()).unwrap();
+    let original = fs::read_to_string(generator).unwrap();
+    let variants = [
+        original.replace("seed: 42", "seed: 43"),
+        original.replace("probability: 0.5", "probability: -0.5"),
+        original.replace("probability: 0.5", "probability: 0.4"),
+        original.replace("value: \"true\"", "value: \"invalid\""),
+        original.replace("recording_day: 0", "recording_day: -1"),
+        original.replace("name: exposure", "name: unknown"),
+        format!(
+            "schema_version: \"1\"\nseed: 42\nepisode_count: 1\nvariables:\n{}",
+            original
+                .split("  - name: outcome")
+                .nth(1)
+                .map(|tail| format!("  - name: outcome{tail}"))
+                .unwrap()
+        ),
+        original.replace("episode_count: 100", "episode_count: 0"),
+        original.replace("schema_version: \"1\"", "schema_version: \"3\""),
+        "schema_version: [".into(),
+    ];
+    for (i, contents) in variants.iter().enumerate() {
+        let config = dir.join(format!("config-{i}.yaml"));
+        let output = dir.join(format!("output-{i}"));
+        fs::write(&config, contents).unwrap();
+        let success = cli(&[
+            "generate",
+            study,
+            config.to_str().unwrap(),
+            output.to_str().unwrap(),
+        ]);
+        if i == 0 {
+            assert!(success);
+            assert_ne!(
+                fs::read(first.join("fixture.yaml")).unwrap(),
+                fs::read(output.join("fixture.yaml")).unwrap()
+            );
+        } else {
+            assert!(!success, "variant {i}");
+            assert!(!output.exists());
+            assert!(!dir.join(format!("output-{i}.janus-staging")).exists());
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn conditional_generation_replays_and_cleans_up_failures() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let study = root.join("examples/study.yaml");
+    let config = root.join("examples/generator-conditional.yaml");
+    let dir = std::env::temp_dir().join(format!("janus-conditional-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let first = dir.join("first");
+    let second = dir.join("second");
+    for output in [&first, &second] {
+        assert!(cli(&[
+            "generate",
+            study.to_str().unwrap(),
+            config.to_str().unwrap(),
+            output.to_str().unwrap()
+        ]));
+    }
+    assert!(!cli(&[
+        "generate",
+        study.to_str().unwrap(),
+        config.to_str().unwrap(),
+        first.to_str().unwrap()
+    ]));
+    assert!(cli(&[
+        "validate",
+        first.join("study.yaml").to_str().unwrap(),
+        first.join("fixture.yaml").to_str().unwrap()
+    ]));
+    let manifest: serde_yaml::Value =
+        serde_yaml::from_slice(&fs::read(first.join("manifest.yaml")).unwrap()).unwrap();
+    let input: serde_yaml::Value = serde_yaml::from_slice(&fs::read(&config).unwrap()).unwrap();
+    assert_eq!(manifest["generator"]["configuration"], input);
+    let replay_config = dir.join("replay.yaml");
+    fs::write(
+        &replay_config,
+        serde_yaml::to_string(&manifest["generator"]["configuration"]).unwrap(),
+    )
+    .unwrap();
+    let replay = dir.join("replay");
+    assert!(cli(&[
+        "generate",
+        first.join("study.yaml").to_str().unwrap(),
+        replay_config.to_str().unwrap(),
+        replay.to_str().unwrap()
+    ]));
+    let names = [
+        "study.yaml",
+        "fixture.yaml",
+        "cohort.yaml",
+        "exclusions.yaml",
+        "summary.yaml",
+        "integrity.yaml",
+        "diagnostics.yaml",
+        "manifest.yaml",
+    ];
+    let listed = manifest["artifacts"].as_sequence().unwrap();
+    assert_eq!(listed.len(), names.len());
+    assert_eq!(fs::read_dir(&first).unwrap().count(), names.len());
+    for name in names {
+        assert!(listed.iter().any(|v| v.as_str() == Some(name)));
+        let contents = fs::read(first.join(name)).unwrap();
+        assert_eq!(contents, fs::read(second.join(name)).unwrap());
+        assert_eq!(contents, fs::read(replay.join(name)).unwrap());
+    }
+    let changed = dir.join("changed.yaml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&changed, text.replace("seed: 42", "seed: 43")).unwrap();
+    let changed_output = dir.join("changed");
+    assert!(cli(&[
+        "generate",
+        study.to_str().unwrap(),
+        changed.to_str().unwrap(),
+        changed_output.to_str().unwrap()
+    ]));
+    assert_ne!(
+        fs::read(first.join("fixture.yaml")).unwrap(),
+        fs::read(changed_output.join("fixture.yaml")).unwrap()
+    );
+    fs::write(
+        &changed,
+        text.replace("when: {exposure: \"false\"}", "when: {exposure: \"true\"}"),
+    )
+    .unwrap();
+    let failed = dir.join("failed");
+    assert!(!cli(&[
+        "generate",
+        study.to_str().unwrap(),
+        changed.to_str().unwrap(),
+        failed.to_str().unwrap()
+    ]));
+    assert!(!failed.exists());
+    assert!(!dir.join("failed.janus-staging").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn patient_split_and_holdout_provenance_workflow() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let study = root.join("examples/study.yaml");
+    let fixture = root.join("examples/fixture.yaml");
+    let config = root.join("examples/split.yaml");
+    let evaluation = root.join("examples/evaluation.yaml");
+    let synthetic = root.join("examples/reference.yaml");
+    let dir = std::env::temp_dir().join(format!("janus-split-test-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let split = dir.join("split");
+    let replay = dir.join("replay");
+    for out in [&split, &replay] {
+        assert!(cli(&[
+            "split",
+            study.to_str().unwrap(),
+            fixture.to_str().unwrap(),
+            config.to_str().unwrap(),
+            out.to_str().unwrap()
+        ]));
+    }
+    let dev: Fixture =
+        serde_yaml::from_slice(&fs::read(split.join("development.yaml")).unwrap()).unwrap();
+    let hold: Fixture =
+        serde_yaml::from_slice(&fs::read(split.join("holdout.yaml")).unwrap()).unwrap();
+    assert!(dev
+        .events
+        .iter()
+        .all(|e| !hold.events.iter().any(|h| h.patient_id == e.patient_id)));
+    assert_eq!(
+        fs::read(split.join("holdout.yaml")).unwrap(),
+        fs::read(replay.join("holdout.yaml")).unwrap()
+    );
+    let split_manifest: serde_yaml::Value =
+        serde_yaml::from_slice(&fs::read(split.join("manifest.yaml")).unwrap()).unwrap();
+    assert_eq!(
+        split_manifest["development_patients"].as_u64().unwrap()
+            + split_manifest["holdout_patients"].as_u64().unwrap(),
+        2
+    );
+    assert_eq!(
+        split_manifest["development_episodes"].as_u64().unwrap()
+            + split_manifest["holdout_episodes"].as_u64().unwrap(),
+        3
+    );
+    for name in ["development.yaml", "holdout.yaml", "manifest.yaml"] {
+        assert_eq!(
+            fs::read(split.join(name)).unwrap(),
+            fs::read(replay.join(name)).unwrap()
+        );
+    }
+    let manifest = split.join("manifest.yaml");
+    let eval_out = dir.join("evaluation");
+    assert!(cli(&[
+        "evaluate",
+        study.to_str().unwrap(),
+        synthetic.to_str().unwrap(),
+        split.join("holdout.yaml").to_str().unwrap(),
+        evaluation.to_str().unwrap(),
+        eval_out.to_str().unwrap(),
+        "--split-manifest",
+        manifest.to_str().unwrap()
+    ]));
+    let tampered = dir.join("tampered.yaml");
+    let mut modified = hold.clone();
+    if let Some(event) = modified.events.first_mut() {
+        event.provenance.push_str("_modified");
+    } else {
+        modified.schema_version = "1".into();
+    }
+    fs::write(&tampered, serde_yaml::to_string(&modified).unwrap()).unwrap();
+    assert!(!cli(&[
+        "evaluate",
+        study.to_str().unwrap(),
+        synthetic.to_str().unwrap(),
+        tampered.to_str().unwrap(),
+        evaluation.to_str().unwrap(),
+        dir.join("bad-eval").to_str().unwrap(),
+        "--split-manifest",
+        manifest.to_str().unwrap()
+    ]));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn csv_parquet_round_trip_and_existing_workflows() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir =
+        std::env::temp_dir().join(format!("janus-tabular-integration-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let study = root.join("examples/study.yaml");
+    let mapping = root.join("examples/mapping.yaml");
+    let source = root.join("examples/source.csv");
+    assert!(cli(&[
+        "validate-csv",
+        source.to_str().unwrap(),
+        mapping.to_str().unwrap()
+    ]));
+    for name in ["a", "b"] {
+        assert!(cli(&[
+            "import-csv",
+            source.to_str().unwrap(),
+            mapping.to_str().unwrap(),
+            dir.join(name).to_str().unwrap()
+        ]));
+    }
+    for name in [
+        "data.parquet",
+        "schema.yaml",
+        "validation.yaml",
+        "manifest.yaml",
+    ] {
+        assert_eq!(
+            fs::read(dir.join("a").join(name)).unwrap(),
+            fs::read(dir.join("b").join(name)).unwrap()
+        );
+    }
+    let parquet = dir.join("a/data.parquet");
+    assert!(cli(&[
+        "inspect",
+        parquet.to_str().unwrap(),
+        dir.join("inspection").to_str().unwrap()
+    ]));
+    assert!(cli(&[
+        "inspect",
+        dir.join("b/data.parquet").to_str().unwrap(),
+        dir.join("inspection-b").to_str().unwrap()
+    ]));
+    for name in ["inspection.yaml", "manifest.yaml"] {
+        assert_eq!(
+            fs::read(dir.join("inspection").join(name)).unwrap(),
+            fs::read(dir.join("inspection-b").join(name)).unwrap()
+        );
+    }
+    assert!(cli(&[
+        "run",
+        study.to_str().unwrap(),
+        parquet.to_str().unwrap(),
+        dir.join("run").to_str().unwrap()
+    ]));
+    assert!(cli(&[
+        "split",
+        study.to_str().unwrap(),
+        parquet.to_str().unwrap(),
+        root.join("examples/split-for-fit.yaml").to_str().unwrap(),
+        dir.join("split").to_str().unwrap()
+    ]));
+    assert!(cli(&[
+        "fit",
+        study.to_str().unwrap(),
+        parquet.to_str().unwrap(),
+        root.join("examples/fit.yaml").to_str().unwrap(),
+        dir.join("fit").to_str().unwrap()
+    ]));
+    assert!(cli(&[
+        "evaluate",
+        study.to_str().unwrap(),
+        parquet.to_str().unwrap(),
+        parquet.to_str().unwrap(),
+        root.join("examples/evaluation.yaml").to_str().unwrap(),
+        dir.join("evaluation").to_str().unwrap()
+    ]));
+    let exported = dir.join("export.csv");
+    assert!(cli(&[
+        "export-csv",
+        parquet.to_str().unwrap(),
+        exported.to_str().unwrap()
+    ]));
+    assert!(cli(&[
+        "import-csv",
+        exported.to_str().unwrap(),
+        mapping.to_str().unwrap(),
+        dir.join("replayed").to_str().unwrap()
+    ]));
+    assert_eq!(
+        fs::read(&parquet).unwrap(),
+        fs::read(dir.join("replayed/data.parquet")).unwrap()
+    );
+    let report = fs::read_to_string(dir.join("inspection/inspection.yaml")).unwrap();
+    assert!(!report.contains("P001"));
+    assert!(!cli(&[
+        "import-csv",
+        source.to_str().unwrap(),
+        mapping.to_str().unwrap(),
+        dir.join("a").to_str().unwrap()
+    ]));
+    let invalid = dir.join("invalid.csv");
+    fs::write(&invalid, "patient_id\nfoo\n").unwrap();
+    let rejected = dir.join("rejected");
+    assert!(!cli(&[
+        "import-csv",
+        invalid.to_str().unwrap(),
+        mapping.to_str().unwrap(),
+        rejected.to_str().unwrap()
+    ]));
+    assert!(!rejected.exists());
+    let mut altered_schema: serde_yaml::Value =
+        serde_yaml::from_slice(&fs::read(dir.join("a/schema.yaml")).unwrap()).unwrap();
+    altered_schema["study_fingerprint"] = "wrong".into();
+    fs::write(
+        dir.join("a/schema.yaml"),
+        serde_yaml::to_string(&altered_schema).unwrap(),
+    )
+    .unwrap();
+    assert!(!cli(&[
+        "validate",
+        study.to_str().unwrap(),
+        parquet.to_str().unwrap()
+    ]));
+    for field in ["mapping_fingerprint", "schema_version"] {
+        let mut altered: serde_yaml::Value =
+            serde_yaml::from_slice(&fs::read(dir.join("b/schema.yaml")).unwrap()).unwrap();
+        altered[field] = "wrong".into();
+        fs::write(
+            dir.join("a/schema.yaml"),
+            serde_yaml::to_string(&altered).unwrap(),
+        )
+        .unwrap();
+        assert!(!cli(&[
+            "validate",
+            study.to_str().unwrap(),
+            parquet.to_str().unwrap()
+        ]));
+    }
+    fs::copy(dir.join("b/schema.yaml"), dir.join("a/schema.yaml")).unwrap();
+    let mut bytes = fs::read(&parquet).unwrap();
+    bytes[10] ^= 1;
+    fs::write(&parquet, bytes).unwrap();
+    assert!(!cli(&[
+        "validate",
+        study.to_str().unwrap(),
+        parquet.to_str().unwrap()
+    ]));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn flat_descriptive_requires_source_config_and_output_under_datasets() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let data_root = root.join("datasets");
+    let source = data_root.join("flat-cli-test.csv");
+    let config = data_root.join("flat-cli-test.yaml");
+    let output = data_root.join("results/flat-cli-test-output");
+    fs::create_dir_all(output.parent().unwrap()).unwrap();
+    if output.exists() {
+        fs::remove_dir_all(&output).unwrap();
+    }
+    fs::write(&source, "no,arm,x\na,LD,1\nb,LD,2\nc,NoLD,3\n").unwrap();
+    fs::write(&config, "schema_version: '1'\nallocation_column: arm\nallocation_values: [LD, NoLD]\nsplit_seed: 3\ndevelopment_proportion: 0.67\nbootstrap_replicates: 100\nbootstrap_confidence_level: 0.95\nthresholds: {max_missingness_rate_difference: 1.0, max_categorical_tvd: 1.0, max_numeric_quantile_difference: 1000.0}\nvariables:\n  - {column: x, kind: numeric}\n").unwrap();
+    assert!(cli(&[
+        "describe-flat",
+        source.to_str().unwrap(),
+        config.to_str().unwrap(),
+        output.to_str().unwrap()
+    ]));
+    assert!(!cli(&[
+        "describe-flat",
+        source.to_str().unwrap(),
+        root.join("examples/mapping.yaml").to_str().unwrap(),
+        data_root
+            .join("results/flat-cli-test-rejected")
+            .to_str()
+            .unwrap()
+    ]));
+    fs::remove_dir_all(output).unwrap();
+    fs::remove_file(source).unwrap();
+    fs::remove_file(config).unwrap();
 }

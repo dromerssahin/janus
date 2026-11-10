@@ -1,5 +1,11 @@
 # Retrospective study model
 
+The current fictional example uses exposure as the day-0 episode index,
+baseline severity and comorbidity as index-available baseline variables,
+treatment group as index-time context, and a binary outcome assessed through
+day 365 inclusive. Observation coverage and censoring metadata are descriptive
+and do not imply complete follow-up or causal interpretation.
+
 Janus should describe many retrospective cohort studies without assuming one
 specialty or requiring all studies to share the same variables. A study-specific
 configuration maps source data and clinical concepts into general primitives.
