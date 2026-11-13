@@ -42,6 +42,14 @@ fn load_fixture(path: &Path, study: &Study) -> Result<Fixture, Box<dyn std::erro
         Ok(load(path)?)
     }
 }
+#[derive(Clone, Copy, Debug, Default, clap::ValueEnum)]
+enum CliGeneratorKind {
+    #[default]
+    Configured,
+    #[value(name = "neural-ctgan")]
+    Neural,
+}
+
 #[derive(Parser)]
 struct Cli {
     #[command(subcommand)]
@@ -117,10 +125,19 @@ enum Cmd {
     },
     Generate {
         study: PathBuf,
-        generator: PathBuf,
+        generator_config: PathBuf,
         output: PathBuf,
         #[arg(long)]
         evidence_registry: Option<PathBuf>,
+        /// Generator backend: 'configured' (default YAML generator) or 'neural-ctgan'
+        #[arg(long = "generator", value_enum, default_value_t = CliGeneratorKind::Configured)]
+        generator_kind: CliGeneratorKind,
+        /// Training dataset (.csv or .parquet) for neural-ctgan generation
+        #[arg(long)]
+        training_data: Option<PathBuf>,
+        /// Optional override for scripts/neural_bridge.py path
+        #[arg(long)]
+        bridge_script: Option<PathBuf>,
     },
     Split {
         study: PathBuf,
@@ -435,57 +452,72 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Cmd::Generate {
             study,
-            generator,
+            generator_config,
             output,
             evidence_registry,
-        } => {
-            let study: Study = load(&study)?;
-            let config: GeneratorConfig = load(&generator)?;
-            validate_evidence_links(&study, Some(&config))?;
-            let registry: Option<EvidenceRegistry> =
-                evidence_registry.as_ref().map(|p| load(p)).transpose()?;
-            if let Some(registry) = &registry {
-                validate_registry_links(registry, &study, Some(&config))?;
-            }
-            let evidence =
-                evidence_provenance(registry.as_ref(), &[&study.evidence, &config.evidence])?;
-            if let Some(expected) = &config.registry_fingerprint {
-                if evidence.as_ref().map(|e| &e.registry_fingerprint) != Some(expected) {
-                    return Err("generator registry fingerprint does not match".into());
+            generator_kind,
+            training_data,
+            bridge_script,
+        } => match generator_kind {
+            CliGeneratorKind::Configured => {
+                let study: Study = load(&study)?;
+                let config: GeneratorConfig = load(&generator_config)?;
+                validate_evidence_links(&study, Some(&config))?;
+                let registry: Option<EvidenceRegistry> =
+                    evidence_registry.as_ref().map(|p| load(p)).transpose()?;
+                if let Some(registry) = &registry {
+                    validate_registry_links(registry, &study, Some(&config))?;
                 }
+                let evidence =
+                    evidence_provenance(registry.as_ref(), &[&study.evidence, &config.evidence])?;
+                if let Some(expected) = &config.registry_fingerprint {
+                    if evidence.as_ref().map(|e| &e.registry_fingerprint) != Some(expected) {
+                        return Err("generator registry fingerprint does not match".into());
+                    }
+                }
+                let fixture = generate(&study, &config)?;
+                let mut r = run(&study, &fixture)?;
+                r.manifest.evidence = evidence;
+                r.manifest.software = Some(software_identity()?);
+                r.manifest.study_fingerprint = Some(yaml_fingerprint(&study)?);
+                r.manifest.generator_fingerprint = Some(yaml_fingerprint(&config)?);
+                r.manifest.fixture_fingerprint = Some(fixture_fingerprint(&fixture)?);
+                r.manifest.artifacts.push("fixture.yaml".into());
+                r.manifest.artifacts.push("study.yaml".into());
+                r.manifest.generator = Some(GeneratorManifest {
+                    configuration: config.clone(),
+                    rng: "SplitMix64; upper 53 bits mapped to [0,1)".into(),
+                    software_version: env!("CARGO_PKG_VERSION").into(),
+                    reproducibility_limits: if config.schema_version == "4" {
+                        "Repeatability is tested only for the same software, dependencies and environment. Repeated counts and inclusive timing ranges are configured assumptions; complete observation is declared only when configured. This does not establish clinical plausibility, privacy, causal, censoring, or external validity.".into()
+                    } else {
+                        "Repeatability is tested only for the same software, dependencies and environment; floating-point and serialization behavior may differ across environments. Configured associations do not establish clinical, causal, privacy or external validity.".into()
+                    },
+                });
+                let artifacts = [
+                    ("study.yaml", serde_yaml::to_string(&study)?),
+                    ("fixture.yaml", serde_yaml::to_string(&fixture)?),
+                    ("cohort.yaml", serde_yaml::to_string(&r.cohort)?),
+                    ("exclusions.yaml", serde_yaml::to_string(&r.exclusions)?),
+                    ("summary.yaml", serde_yaml::to_string(&r.summary)?),
+                    ("integrity.yaml", serde_yaml::to_string(&r.integrity)?),
+                    ("diagnostics.yaml", serde_yaml::to_string(&r.diagnostics)?),
+                    ("manifest.yaml", serde_yaml::to_string(&r.manifest)?),
+                ];
+                write_artifacts(&output, &artifacts)?;
+                println!("wrote {}", output.display());
             }
-            let fixture = generate(&study, &config)?;
-            let mut r = run(&study, &fixture)?;
-            r.manifest.evidence = evidence;
-            r.manifest.software = Some(software_identity()?);
-            r.manifest.study_fingerprint = Some(yaml_fingerprint(&study)?);
-            r.manifest.generator_fingerprint = Some(yaml_fingerprint(&config)?);
-            r.manifest.fixture_fingerprint = Some(fixture_fingerprint(&fixture)?);
-            r.manifest.artifacts.push("fixture.yaml".into());
-            r.manifest.artifacts.push("study.yaml".into());
-            r.manifest.generator = Some(GeneratorManifest {
-                configuration: config.clone(),
-                rng: "SplitMix64; upper 53 bits mapped to [0,1)".into(),
-                software_version: env!("CARGO_PKG_VERSION").into(),
-                reproducibility_limits: if config.schema_version == "4" {
-                    "Repeatability is tested only for the same software, dependencies and environment. Repeated counts and inclusive timing ranges are configured assumptions; complete observation is declared only when configured. This does not establish clinical plausibility, privacy, causal, censoring, or external validity.".into()
-                } else {
-                    "Repeatability is tested only for the same software, dependencies and environment; floating-point and serialization behavior may differ across environments. Configured associations do not establish clinical, causal, privacy or external validity.".into()
-                },
-            });
-            let artifacts = [
-                ("study.yaml", serde_yaml::to_string(&study)?),
-                ("fixture.yaml", serde_yaml::to_string(&fixture)?),
-                ("cohort.yaml", serde_yaml::to_string(&r.cohort)?),
-                ("exclusions.yaml", serde_yaml::to_string(&r.exclusions)?),
-                ("summary.yaml", serde_yaml::to_string(&r.summary)?),
-                ("integrity.yaml", serde_yaml::to_string(&r.integrity)?),
-                ("diagnostics.yaml", serde_yaml::to_string(&r.diagnostics)?),
-                ("manifest.yaml", serde_yaml::to_string(&r.manifest)?),
-            ];
-            write_artifacts(&output, &artifacts)?;
-            println!("wrote {}", output.display());
-        }
+            CliGeneratorKind::Neural => {
+                run_neural_generate(
+                    &study,
+                    &generator_config,
+                    &output,
+                    training_data.as_deref(),
+                    bridge_script.as_deref(),
+                )?;
+                println!("wrote {}", output.display());
+            }
+        },
         Cmd::Split {
             study,
             fixture,
@@ -668,6 +700,94 @@ fn utc_timestamp_now() -> String {
     let y = if m <= 2 { y + 1 } else { y };
 
     format!("{y:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn run_neural_generate(
+    study_path: &Path,
+    config_path: &Path,
+    output: &Path,
+    training_data: Option<&Path>,
+    bridge_script: Option<&Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let study: Study = load(study_path)?;
+    let config: janus::neural::NeuralGeneratorConfig = load(config_path)?;
+    config.validate()?;
+
+    let training_path = match training_data {
+        Some(p) => p.to_path_buf(),
+        None => match &config.training_data {
+            Some(p) => PathBuf::from(p),
+            None => {
+                return Err(
+                    "--training-data is required when using --generator neural-ctgan".into(),
+                )
+            }
+        },
+    };
+
+    if output.symlink_metadata().is_ok() {
+        return Err("output directory already exists".into());
+    }
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut staging_name = output
+        .file_name()
+        .ok_or("output must have a file name")?
+        .to_os_string();
+    staging_name.push(".janus-staging");
+    let staging = parent.join(staging_name);
+    fs::create_dir(&staging)?;
+
+    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let bridge_manifest = janus::neural::run_neural_bridge(
+            &training_path,
+            &config,
+            &staging,
+            bridge_script,
+        )?;
+        let manifest = janus::neural::NeuralGeneratorManifest {
+            schema_version: "1".into(),
+            generator_kind: janus::GeneratorKind::Neural,
+            model_type: bridge_manifest.model_type,
+            hyperparameters: bridge_manifest.hyperparameters,
+            epochs: bridge_manifest.epochs,
+            seed: bridge_manifest.seed,
+            n_samples: bridge_manifest.n_samples,
+            training_dataset_fingerprint: bridge_manifest.training_dataset_fingerprint,
+            training_rows: bridge_manifest.training_rows,
+            training_columns: bridge_manifest.training_columns,
+            discrete_columns: bridge_manifest.discrete_columns,
+            samples_fingerprint: bridge_manifest.samples_fingerprint,
+            study_fingerprint: Some(yaml_fingerprint(&study)?),
+            config_fingerprint: Some(yaml_fingerprint(&config)?),
+            timestamp: bridge_manifest.timestamp,
+            python_version: bridge_manifest.python_version,
+            ctgan_version: bridge_manifest.ctgan_version,
+            torch_version: bridge_manifest.torch_version,
+            software_version: env!("CARGO_PKG_VERSION").into(),
+            artifacts: vec![
+                "study.yaml".into(),
+                "config.json".into(),
+                "samples.csv".into(),
+                "model.pkl".into(),
+                "neural_manifest.json".into(),
+                "manifest.json".into(),
+            ],
+            reproducibility_limits: "Deterministic seeding depends on Python, PyTorch, and ctgan versions and hardware backend; identical seeds are verified only within the recorded environment and do not establish clinical, causal, or privacy validity.".into(),
+        };
+        fs::write(staging.join("study.yaml"), serde_yaml::to_string(&study)?)?;
+        fs::write(staging.join("manifest.json"), manifest.to_json()?)?;
+        fs::rename(&staging, output)?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        fs::remove_dir_all(&staging).ok();
+    }
+    result
 }
 
 fn run_forensic_eval(

@@ -8,7 +8,10 @@ use thiserror::Error;
 
 pub mod coherence;
 pub mod forensic;
+pub mod neural;
 pub mod review;
+
+pub use neural::GeneratorKind;
 
 #[derive(Debug, Error)]
 pub enum Error {
