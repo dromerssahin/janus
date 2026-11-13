@@ -95,6 +95,21 @@ enum Cmd {
         #[arg(long)]
         comparison: Option<PathBuf>,
     },
+    /// Run forensic evaluation comparing real and synthetic datasets
+    ForensicEval {
+        /// Path to real dataset (CSV or Parquet)
+        #[arg(long)]
+        real: PathBuf,
+        /// Path to synthetic dataset (CSV or Parquet)
+        #[arg(long)]
+        synthetic: PathBuf,
+        /// Random seed for discriminator
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Optional JSON output path (defaults to stdout)
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
     Run {
         study: PathBuf,
         fixture: PathBuf,
@@ -600,6 +615,115 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             write_artifacts(&output, &artifacts)?;
             println!("wrote {}", output.display())
         }
+        Cmd::ForensicEval {
+            real,
+            synthetic,
+            seed,
+            output,
+        } => {
+            run_forensic_eval(&real, &synthetic, seed, output.as_deref())?;
+        }
+    }
+    Ok(())
+}
+
+fn schema_fingerprint(columns: &[String], nrows: usize) -> String {
+    let mut hash = 0xcbf29ce484222325u64;
+    for col in columns {
+        for byte in col.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= 0u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    for byte in nrows.to_le_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("fnv1a64-schema:{hash:016x}")
+}
+
+fn utc_timestamp_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+
+    // Howard Hinnant's civil_from_days algorithm
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+
+    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn run_forensic_eval(
+    real_path: &Path,
+    synthetic_path: &Path,
+    seed: u64,
+    output: Option<&Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let real_table = janus::tabular::load_numeric_table(real_path)?;
+    let synth_table = janus::tabular::load_numeric_table(synthetic_path)?;
+
+    if real_table.columns != synth_table.columns {
+        return Err(format!(
+            "incompatible schemas: real numeric columns {:?} do not match synthetic numeric columns {:?}",
+            real_table.columns, synth_table.columns
+        )
+        .into());
+    }
+
+    let nrows_real = real_table.data.nrows();
+    let nrows_synth = synth_table.data.nrows();
+    let mut distributional_tests = Vec::with_capacity(real_table.columns.len());
+    for (col_idx, col_name) in real_table.columns.iter().enumerate() {
+        let real_col: Vec<f64> = real_table.data.column(col_idx).iter().copied().collect();
+        let synth_col: Vec<f64> = synth_table.data.column(col_idx).iter().copied().collect();
+        distributional_tests.push(janus::forensic::kolmogorov_smirnov_test(
+            col_name,
+            &real_col,
+            &synth_col,
+        )?);
+    }
+
+    let correlation_distance =
+        janus::forensic::correlation_distance(&real_table.data, &synth_table.data)?;
+    let discriminator =
+        janus::forensic::train_discriminator(&real_table.data, &synth_table.data, seed)?;
+
+    let report = janus::forensic::ForensicReport {
+        dataset_fingerprint_real: schema_fingerprint(&real_table.columns, nrows_real),
+        dataset_fingerprint_synthetic: schema_fingerprint(&synth_table.columns, nrows_synth),
+        seed,
+        distributional_tests,
+        correlation_distance,
+        temporal_patterns: None,
+        discriminator,
+        timestamp: utc_timestamp_now(),
+    };
+
+    let json = report.to_json()?;
+    if let Some(out_path) = output {
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(out_path, json)?;
+    } else {
+        println!("{json}");
     }
     Ok(())
 }
@@ -627,6 +751,51 @@ mod tests {
         assert!(write_artifacts(&dir.join("run.a"), &[("ok", "a".into())]).is_err());
         write_artifacts(&dir.join("run.b"), &[("ok", "b".into())]).unwrap();
         assert_eq!(fs::read_to_string(dir.join("run.b/ok")).unwrap(), "b");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn forensic_eval_generates_aggregate_json_report() {
+        let dir = std::env::temp_dir().join(format!("janus-forensic-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let real_path = dir.join("real.csv");
+        let synth_path = dir.join("synth.csv");
+        let out_path = dir.join("report.json");
+
+        let real_csv = "age,score\n20,1.0\n30,2.0\n40,3.0\n50,4.0\n60,5.0\n70,6.0\n";
+        let synth_csv = "age,score\n22,1.2\n32,2.1\n42,3.1\n52,4.2\n62,5.1\n72,6.2\n";
+        fs::write(&real_path, real_csv).unwrap();
+        fs::write(&synth_path, synth_csv).unwrap();
+
+        run_forensic_eval(&real_path, &synth_path, 42, Some(&out_path)).unwrap();
+        let json = fs::read_to_string(&out_path).unwrap();
+        let report: janus::forensic::ForensicReport = serde_yaml::from_str(&json).unwrap();
+        assert_eq!(report.seed, 42);
+        assert_eq!(report.distributional_tests.len(), 2);
+        assert_eq!(report.correlation_distance.n_variables, 2);
+        assert!(report.timestamp.ends_with('Z'));
+        assert!(report.dataset_fingerprint_real.starts_with("fnv1a64-schema:"));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn forensic_eval_rejects_incompatible_schemas_and_missing_files() {
+        let dir =
+            std::env::temp_dir().join(format!("janus-forensic-err-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let real_path = dir.join("real.csv");
+        let synth_path = dir.join("synth.csv");
+        let empty_path = dir.join("empty.csv");
+
+        fs::write(&real_path, "age,score\n20,1.0\n30,2.0\n").unwrap();
+        fs::write(&synth_path, "age,other\n22,1.2\n32,2.1\n").unwrap();
+        fs::write(&empty_path, "age,score\n").unwrap();
+
+        assert!(run_forensic_eval(&real_path, &synth_path, 42, None).is_err());
+        assert!(run_forensic_eval(&dir.join("missing.csv"), &synth_path, 42, None).is_err());
+        assert!(run_forensic_eval(&empty_path, &real_path, 42, None).is_err());
+
         fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -7,6 +7,7 @@ use std::{
 use thiserror::Error;
 
 pub mod coherence;
+pub mod forensic;
 pub mod review;
 
 #[derive(Debug, Error)]

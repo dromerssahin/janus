@@ -4473,6 +4473,228 @@ pub fn export_mapped_csv(
     Ok(())
 }
 
+/// Numeric feature matrix extracted from a CSV or Parquet dataset.
+#[derive(Debug, Clone)]
+pub struct NumericTable {
+    pub columns: Vec<String>,
+    pub data: ndarray::Array2<f64>,
+}
+
+/// Load numeric columns from a CSV or Parquet file into an `Array2<f64>`.
+pub fn load_numeric_table(path: &Path) -> Result<NumericTable, Box<dyn Error>> {
+    if !path.exists() {
+        return Err(format!("dataset file not found: {}", path.display()).into());
+    }
+    if path.extension().is_some_and(|ext| ext == "parquet") {
+        load_numeric_parquet(path)
+    } else {
+        load_numeric_csv(path)
+    }
+}
+
+fn is_missing_cell(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("na") || trimmed.eq_ignore_ascii_case("nan")
+}
+
+fn load_numeric_csv(path: &Path) -> Result<NumericTable, Box<dyn Error>> {
+    let mut reader = csv::Reader::from_path(path)?;
+    let headers: Vec<String> = reader
+        .headers()?
+        .iter()
+        .map(|h| h.trim().to_string())
+        .collect();
+    if headers.is_empty() {
+        return Err(format!("dataset has no columns: {}", path.display()).into());
+    }
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for record in reader.records() {
+        let record = record?;
+        rows.push(record.iter().map(|v| v.to_string()).collect());
+    }
+    if rows.is_empty() {
+        return Err(format!("dataset is empty (0 rows): {}", path.display()).into());
+    }
+    let ncols = headers.len();
+    let nrows = rows.len();
+    let mut numeric_cols = Vec::new();
+    let mut col_values: Vec<Vec<f64>> = Vec::new();
+
+    for col_idx in 0..ncols {
+        let mut parsed = Vec::with_capacity(nrows);
+        let mut all_numeric = true;
+        let mut has_non_missing = false;
+        for row in &rows {
+            let raw = row.get(col_idx).map(String::as_str).unwrap_or("");
+            if is_missing_cell(raw) {
+                parsed.push(0.0);
+            } else if let Ok(v) = raw.trim().parse::<f64>() {
+                if v.is_finite() {
+                    has_non_missing = true;
+                    parsed.push(v);
+                } else {
+                    all_numeric = false;
+                    break;
+                }
+            } else {
+                all_numeric = false;
+                break;
+            }
+        }
+        if all_numeric && has_non_missing {
+            numeric_cols.push(headers[col_idx].clone());
+            col_values.push(parsed);
+        }
+    }
+
+    if numeric_cols.is_empty() {
+        return Err(format!("no numeric columns found in {}", path.display()).into());
+    }
+    let mut data = ndarray::Array2::<f64>::zeros((nrows, numeric_cols.len()));
+    for (j, col) in col_values.iter().enumerate() {
+        for (i, &val) in col.iter().enumerate() {
+            data[[i, j]] = val;
+        }
+    }
+    Ok(NumericTable {
+        columns: numeric_cols,
+        data,
+    })
+}
+
+fn load_numeric_parquet(path: &Path) -> Result<NumericTable, Box<dyn Error>> {
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::{
+        Float32Type, Float64Type, Int16Type, Int32Type, Int64Type, Int8Type, UInt16Type,
+        UInt32Type, UInt64Type, UInt8Type,
+    };
+    use arrow_array::Array;
+    use arrow_schema::DataType;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    let file = std::fs::File::open(path)?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
+    let schema = builder.schema().clone();
+    let reader = builder.build()?;
+
+    let numeric_indices: Vec<(usize, String)> = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| {
+            matches!(
+                f.data_type(),
+                DataType::Int8
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::UInt8
+                    | DataType::UInt16
+                    | DataType::UInt32
+                    | DataType::UInt64
+                    | DataType::Float32
+                    | DataType::Float64
+            )
+        })
+        .map(|(idx, f)| (idx, f.name().clone()))
+        .collect();
+
+    if numeric_indices.is_empty() {
+        return Err(format!("no numeric columns found in {}", path.display()).into());
+    }
+
+    let mut col_values: Vec<Vec<f64>> = vec![Vec::new(); numeric_indices.len()];
+    let mut total_rows = 0usize;
+
+    for batch in reader {
+        let batch = batch?;
+        let n = batch.num_rows();
+        total_rows += n;
+        for (out_j, (col_idx, _)) in numeric_indices.iter().enumerate() {
+            let arr = batch.column(*col_idx);
+            let dst = &mut col_values[out_j];
+            match arr.data_type() {
+                DataType::Int8 => {
+                    let a = arr.as_primitive::<Int8Type>();
+                    for i in 0..n {
+                        dst.push(if a.is_null(i) { 0.0 } else { a.value(i) as f64 });
+                    }
+                }
+                DataType::Int16 => {
+                    let a = arr.as_primitive::<Int16Type>();
+                    for i in 0..n {
+                        dst.push(if a.is_null(i) { 0.0 } else { a.value(i) as f64 });
+                    }
+                }
+                DataType::Int32 => {
+                    let a = arr.as_primitive::<Int32Type>();
+                    for i in 0..n {
+                        dst.push(if a.is_null(i) { 0.0 } else { a.value(i) as f64 });
+                    }
+                }
+                DataType::Int64 => {
+                    let a = arr.as_primitive::<Int64Type>();
+                    for i in 0..n {
+                        dst.push(if a.is_null(i) { 0.0 } else { a.value(i) as f64 });
+                    }
+                }
+                DataType::UInt8 => {
+                    let a = arr.as_primitive::<UInt8Type>();
+                    for i in 0..n {
+                        dst.push(if a.is_null(i) { 0.0 } else { a.value(i) as f64 });
+                    }
+                }
+                DataType::UInt16 => {
+                    let a = arr.as_primitive::<UInt16Type>();
+                    for i in 0..n {
+                        dst.push(if a.is_null(i) { 0.0 } else { a.value(i) as f64 });
+                    }
+                }
+                DataType::UInt32 => {
+                    let a = arr.as_primitive::<UInt32Type>();
+                    for i in 0..n {
+                        dst.push(if a.is_null(i) { 0.0 } else { a.value(i) as f64 });
+                    }
+                }
+                DataType::UInt64 => {
+                    let a = arr.as_primitive::<UInt64Type>();
+                    for i in 0..n {
+                        dst.push(if a.is_null(i) { 0.0 } else { a.value(i) as f64 });
+                    }
+                }
+                DataType::Float32 => {
+                    let a = arr.as_primitive::<Float32Type>();
+                    for i in 0..n {
+                        let v = if a.is_null(i) { 0.0 } else { a.value(i) as f64 };
+                        dst.push(if v.is_finite() { v } else { 0.0 });
+                    }
+                }
+                DataType::Float64 => {
+                    let a = arr.as_primitive::<Float64Type>();
+                    for i in 0..n {
+                        let v = if a.is_null(i) { 0.0 } else { a.value(i) };
+                        dst.push(if v.is_finite() { v } else { 0.0 });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if total_rows == 0 {
+        return Err(format!("dataset is empty (0 rows): {}", path.display()).into());
+    }
+
+    let columns: Vec<String> = numeric_indices.into_iter().map(|(_, name)| name).collect();
+    let mut data = ndarray::Array2::<f64>::zeros((total_rows, columns.len()));
+    for (j, col) in col_values.iter().enumerate() {
+        for (i, &val) in col.iter().enumerate() {
+            data[[i, j]] = val;
+        }
+    }
+    Ok(NumericTable { columns, data })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4566,7 +4788,7 @@ mod tests {
         let independent_refs: Vec<_> = independent.iter().collect();
         let (independent_parents, _) =
             fit_flat_penalized_forest(&independent_refs, &variables[..2], "g");
-        assert_eq!(independent_parents, vec![vec![], vec![]]);
+        assert_eq!(independent_parents, vec![Vec::<usize>::new(), vec![]]);
     }
 
     #[test]
