@@ -4,7 +4,8 @@
 //! encode clinical plausibility rules or infer timing and missingness.
 use crate::Error;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use statrs::distribution::{ChiSquared, ContinuousCDF};
+use std::collections::{BTreeSet, HashSet};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -192,6 +193,921 @@ impl ProtocolManifest {
     }
 }
 
+/// Explicit representation of an optional field value that distinguishes missingness
+/// (`""` or `"NA"`) from observed tokens without inferring values or assuming structural absence.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum OptionalField<T> {
+    Observed(T),
+    Missing,
+}
+
+impl<T> OptionalField<T> {
+    pub fn as_option(&self) -> Option<&T> {
+        match self {
+            Self::Observed(value) => Some(value),
+            Self::Missing => None,
+        }
+    }
+
+    pub fn is_missing(&self) -> bool {
+        matches!(self, Self::Missing)
+    }
+}
+
+/// Parse a raw string cell into `OptionalField<f64>`.
+/// Blank strings and `"NA"` are treated as `Missing`, never structural absence.
+pub fn parse_optional_f64(raw: &str, field_name: &str) -> Result<OptionalField<f64>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("NA") {
+        return Ok(OptionalField::Missing);
+    }
+    match trimmed.parse::<f64>() {
+        Ok(val) if val.is_finite() => Ok(OptionalField::Observed(val)),
+        _ => Err(format!(
+            "invalid numeric token '{trimmed}' for field '{field_name}'"
+        )),
+    }
+}
+
+/// Parse a raw string cell into `OptionalField<u8>`.
+/// Blank strings and `"NA"` are treated as `Missing`, never structural absence.
+pub fn parse_optional_u8(raw: &str, field_name: &str) -> Result<OptionalField<u8>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("NA") {
+        return Ok(OptionalField::Missing);
+    }
+    match trimmed.parse::<u8>() {
+        Ok(val) => Ok(OptionalField::Observed(val)),
+        Err(_) => Err(format!(
+            "invalid integer token '{trimmed}' for field '{field_name}'"
+        )),
+    }
+}
+
+/// Distinguishes hard data/chronological integrity checks from study-specific
+/// clinical plausibility rules.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ValidationCategory {
+    /// Hard structural, chronological, or domain-range integrity violation.
+    Integrity,
+    /// Study-specific clinical coherence / plausibility rule violation.
+    Plausibility,
+}
+
+/// Recorded validation failure for a single patient record.
+/// Failures are explicitly recorded rather than silently discarding records.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ValidationFailure {
+    pub record_id: String,
+    pub category: ValidationCategory,
+    pub rule: String,
+    pub message: String,
+}
+
+/// Summary report of cohort validation preserving all record-level failures and missingness counts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ValidationReport {
+    pub total_records: usize,
+    pub valid_records: usize,
+    pub rejected_records: usize,
+    pub integrity_failure_count: usize,
+    pub plausibility_failure_count: usize,
+    pub missing_timestamp_count: usize,
+    pub missing_grade_count: usize,
+    pub failures: Vec<ValidationFailure>,
+}
+
+impl ValidationReport {
+    pub fn is_valid(&self) -> bool {
+        self.failures.is_empty()
+    }
+}
+
+/// Patient timestamps (in hours from reference epoch or baseline) across the care pathway:
+/// Admission -> Surgery -> Discharge -> 90-day Follow-up.
+/// Missing timestamps are represented as `None` and are never inferred.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TemporalTransitionRecord {
+    pub record_id: String,
+    pub admission_time_hours: Option<f64>,
+    pub surgery_time_hours: Option<f64>,
+    pub discharge_time_hours: Option<f64>,
+    pub followup_90d_time_hours: Option<f64>,
+}
+
+impl TemporalTransitionRecord {
+    /// Construct a `TemporalTransitionRecord` from raw string fields (`""` and `"NA"` -> `None`),
+    /// recording any unparseable tokens as `ValidationCategory::Integrity` failures.
+    pub fn from_raw_strings(
+        record_id: impl Into<String>,
+        admission_raw: &str,
+        surgery_raw: &str,
+        discharge_raw: &str,
+        followup_90d_raw: &str,
+    ) -> Result<Self, Vec<ValidationFailure>> {
+        let record_id = record_id.into();
+        let mut failures = Vec::new();
+        let mut parse_field = |raw: &str, name: &str| -> Option<f64> {
+            match parse_optional_f64(raw, name) {
+                Ok(OptionalField::Observed(v)) => Some(v),
+                Ok(OptionalField::Missing) => None,
+                Err(msg) => {
+                    failures.push(ValidationFailure {
+                        record_id: record_id.clone(),
+                        category: ValidationCategory::Integrity,
+                        rule: "timestamp_token_integrity".into(),
+                        message: msg,
+                    });
+                    None
+                }
+            }
+        };
+
+        let admission_time_hours = parse_field(admission_raw, "admission_time_hours");
+        let surgery_time_hours = parse_field(surgery_raw, "surgery_time_hours");
+        let discharge_time_hours = parse_field(discharge_raw, "discharge_time_hours");
+        let followup_90d_time_hours = parse_field(followup_90d_raw, "followup_90d_time_hours");
+
+        if failures.is_empty() {
+            Ok(Self {
+                record_id,
+                admission_time_hours,
+                surgery_time_hours,
+                discharge_time_hours,
+                followup_90d_time_hours,
+            })
+        } else {
+            Err(failures)
+        }
+    }
+
+    /// Count how many of the 4 pathway timestamps are missing on this record.
+    pub fn missing_timestamp_count(&self) -> usize {
+        [
+            self.admission_time_hours,
+            self.surgery_time_hours,
+            self.discharge_time_hours,
+            self.followup_90d_time_hours,
+        ]
+        .iter()
+        .filter(|t| t.is_none())
+        .count()
+    }
+}
+
+/// Validate temporal transitions for a single record:
+/// Admission -> Surgery -> Discharge -> 90-day Follow-up.
+///
+/// - Never infers missing timestamps.
+/// - Checks that all observed timestamps are finite numbers.
+/// - Checks chronological ordering (`t_earlier <= t_later`) across every observed pair in the
+///   sequence `admission -> surgery -> discharge -> followup_90d`.
+pub fn validate_temporal_transitions(record: &TemporalTransitionRecord) -> Vec<ValidationFailure> {
+    let mut failures = Vec::new();
+    if record.record_id.trim().is_empty() {
+        failures.push(ValidationFailure {
+            record_id: record.record_id.clone(),
+            category: ValidationCategory::Integrity,
+            rule: "record_id_present".into(),
+            message: "record_id must not be empty".into(),
+        });
+    }
+
+    let stages: [(&str, Option<f64>); 4] = [
+        ("admission", record.admission_time_hours),
+        ("surgery", record.surgery_time_hours),
+        ("discharge", record.discharge_time_hours),
+        ("followup_90d", record.followup_90d_time_hours),
+    ];
+
+    for (name, value) in &stages {
+        if let Some(t) = value {
+            if !t.is_finite() {
+                failures.push(ValidationFailure {
+                    record_id: record.record_id.clone(),
+                    category: ValidationCategory::Integrity,
+                    rule: "finite_timestamp".into(),
+                    message: format!("{name} timestamp must be finite, got {t}"),
+                });
+            }
+        }
+    }
+
+    // Check pairwise chronological ordering across all observed finite timestamps in sequence.
+    for i in 0..stages.len() {
+        for j in (i + 1)..stages.len() {
+            let (earlier_name, earlier_opt) = stages[i];
+            let (later_name, later_opt) = stages[j];
+            if let (Some(t_early), Some(t_late)) = (earlier_opt, later_opt) {
+                if t_early.is_finite() && t_late.is_finite() && t_late < t_early {
+                    failures.push(ValidationFailure {
+                        record_id: record.record_id.clone(),
+                        category: ValidationCategory::Integrity,
+                        rule: "temporal_transition_order".into(),
+                        message: format!(
+                            "{earlier_name} -> {later_name} violates chronological sequence ({t_early} > {t_late})"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    failures
+}
+
+/// Validate surgical timing window (<72h from admission to surgery when surgery timestamp is present).
+///
+/// - If `surgery_time_hours` is `None`, missingness is preserved without error or inference.
+/// - If `surgery_time_hours` is `Some` and `admission_time_hours` is `None`, records a
+///   `ValidationCategory::Integrity` failure (admission time is never inferred).
+/// - If `surgery_time_hours < admission_time_hours`, records a `ValidationCategory::Integrity`
+///   chronological failure.
+/// - If `surgery_time_hours - admission_time_hours >= 72.0`, records a
+///   `ValidationCategory::Plausibility` failure for the `<72h` neurosurgical window contract.
+pub fn validate_surgical_window_72h(record: &TemporalTransitionRecord) -> Vec<ValidationFailure> {
+    let mut failures = Vec::new();
+    let Some(surgery_t) = record.surgery_time_hours else {
+        return failures;
+    };
+    let Some(admission_t) = record.admission_time_hours else {
+        failures.push(ValidationFailure {
+            record_id: record.record_id.clone(),
+            category: ValidationCategory::Integrity,
+            rule: "surgical_window_requires_admission_timestamp".into(),
+            message: "surgery timestamp is present but admission timestamp is missing; admission timestamp cannot be inferred".into(),
+        });
+        return failures;
+    };
+    if !surgery_t.is_finite() || !admission_t.is_finite() {
+        failures.push(ValidationFailure {
+            record_id: record.record_id.clone(),
+            category: ValidationCategory::Integrity,
+            rule: "finite_timestamp".into(),
+            message: "admission and surgery timestamps must be finite".into(),
+        });
+        return failures;
+    }
+    let elapsed = surgery_t - admission_t;
+    if elapsed < 0.0 {
+        failures.push(ValidationFailure {
+            record_id: record.record_id.clone(),
+            category: ValidationCategory::Integrity,
+            rule: "temporal_transition_order".into(),
+            message: format!(
+                "surgery timestamp ({surgery_t}) precedes admission timestamp ({admission_t})"
+            ),
+        });
+    } else if elapsed >= 72.0 {
+        failures.push(ValidationFailure {
+            record_id: record.record_id.clone(),
+            category: ValidationCategory::Plausibility,
+            rule: "surgical_window_under_72h".into(),
+            message: format!(
+                "surgery_time - admission_time must be < 72.0h when surgery timestamp is present, got {elapsed}h"
+            ),
+        });
+    }
+    failures
+}
+
+/// Scale type for neurological severity grading.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NeuroGradeScale {
+    Wfns,
+    HuntHess,
+}
+
+impl NeuroGradeScale {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Wfns => "wfns",
+            Self::HuntHess => "hunt_hess",
+        }
+    }
+}
+
+/// Validate WFNS or Hunt-Hess grade progression between initial and subsequent assessment.
+///
+/// - Hard integrity check: observed grades must be within `1..=5`.
+/// - Missing grades (`None`) are preserved without inference.
+/// - Study-specific clinical coherence contract: `initial_grade <= subsequent_grade` (where higher
+///   numbers indicate worse severity, so `initial_grade > subsequent_grade` represents clinical
+///   improvement) is required unless `documented_intervention` is `true`.
+pub fn validate_grade_progression(
+    record_id: &str,
+    scale: NeuroGradeScale,
+    initial_grade: Option<u8>,
+    subsequent_grade: Option<u8>,
+    documented_intervention: bool,
+) -> Vec<ValidationFailure> {
+    let mut failures = Vec::new();
+    let scale_name = scale.as_str();
+
+    if let Some(g) = initial_grade {
+        if !(1..=5).contains(&g) {
+            failures.push(ValidationFailure {
+                record_id: record_id.into(),
+                category: ValidationCategory::Integrity,
+                rule: format!("{scale_name}_grade_range"),
+                message: format!("initial {scale_name} grade {g} is outside valid domain 1..=5"),
+            });
+        }
+    }
+    if let Some(g) = subsequent_grade {
+        if !(1..=5).contains(&g) {
+            failures.push(ValidationFailure {
+                record_id: record_id.into(),
+                category: ValidationCategory::Integrity,
+                rule: format!("{scale_name}_grade_range"),
+                message: format!("subsequent {scale_name} grade {g} is outside valid domain 1..=5"),
+            });
+        }
+    }
+
+    if let (Some(init), Some(sub)) = (initial_grade, subsequent_grade) {
+        if (1..=5).contains(&init)
+            && (1..=5).contains(&sub)
+            && init > sub
+            && !documented_intervention
+        {
+            failures.push(ValidationFailure {
+                record_id: record_id.into(),
+                category: ValidationCategory::Plausibility,
+                rule: format!("{scale_name}_progression_monotonicity"),
+                message: format!(
+                    "initial {scale_name} grade ({init}) > subsequent grade ({sub}) indicates spontaneous improvement without documented intervention"
+                ),
+            });
+        }
+    }
+
+    failures
+}
+
+/// Validate discharge vs 90-day modified Rankin Scale (mRS) monotonicity.
+///
+/// - Hard integrity check: observed mRS scores must be within `0..=6`.
+/// - Hard integrity check: if `discharge_mrs == 6` (death at discharge), `followup_90d_mrs < 6`
+///   is impossible even with intervention.
+/// - Missing mRS values (`None`) are preserved and never inferred from death or other fields.
+/// - Study-specific clinical coherence contract: `discharge_mrs <= followup_90d_mrs` (no
+///   spontaneous recovery to a lower mRS score without documented post-discharge/rehab intervention).
+pub fn validate_mrs_monotonicity(
+    record_id: &str,
+    discharge_mrs: Option<u8>,
+    followup_90d_mrs: Option<u8>,
+    documented_intervention: bool,
+) -> Vec<ValidationFailure> {
+    let mut failures = Vec::new();
+
+    if let Some(m) = discharge_mrs {
+        if m > 6 {
+            failures.push(ValidationFailure {
+                record_id: record_id.into(),
+                category: ValidationCategory::Integrity,
+                rule: "mrs_grade_range".into(),
+                message: format!("discharge mRS {m} is outside valid domain 0..=6"),
+            });
+        }
+    }
+    if let Some(m) = followup_90d_mrs {
+        if m > 6 {
+            failures.push(ValidationFailure {
+                record_id: record_id.into(),
+                category: ValidationCategory::Integrity,
+                rule: "mrs_grade_range".into(),
+                message: format!("90-day follow-up mRS {m} is outside valid domain 0..=6"),
+            });
+        }
+    }
+
+    if let (Some(d_mrs), Some(f_mrs)) = (discharge_mrs, followup_90d_mrs) {
+        if d_mrs <= 6 && f_mrs <= 6 {
+            if d_mrs == 6 && f_mrs < 6 {
+                failures.push(ValidationFailure {
+                    record_id: record_id.into(),
+                    category: ValidationCategory::Integrity,
+                    rule: "mrs_death_irreversibility".into(),
+                    message: format!(
+                        "discharge mRS is 6 (death) but 90-day mRS is {f_mrs}"
+                    ),
+                });
+            } else if d_mrs > f_mrs && !documented_intervention {
+                failures.push(ValidationFailure {
+                    record_id: record_id.into(),
+                    category: ValidationCategory::Plausibility,
+                    rule: "mrs_discharge_to_90d_monotonicity".into(),
+                    message: format!(
+                        "discharge mRS ({d_mrs}) > 90-day mRS ({f_mrs}) indicates spontaneous recovery without documented intervention"
+                    ),
+                });
+            }
+        }
+    }
+
+    failures
+}
+
+/// Complete neurosurgical patient record for Phase 3 temporal and clinical coherence validation.
+/// Missing values are represented as `None` and are never inferred.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NeurosurgicalCoherenceRecord {
+    pub temporal: TemporalTransitionRecord,
+    pub initial_wfns: Option<u8>,
+    pub subsequent_wfns: Option<u8>,
+    pub initial_hunt_hess: Option<u8>,
+    pub subsequent_hunt_hess: Option<u8>,
+    pub documented_acute_intervention: bool,
+    pub discharge_mrs: Option<u8>,
+    pub followup_90d_mrs: Option<u8>,
+    pub documented_recovery_intervention: bool,
+}
+
+impl NeurosurgicalCoherenceRecord {
+    /// Count missing clinical grade fields (`initial_wfns`, `subsequent_wfns`,
+    /// `initial_hunt_hess`, `subsequent_hunt_hess`, `discharge_mrs`, `followup_90d_mrs`).
+    pub fn missing_grade_count(&self) -> usize {
+        [
+            self.initial_wfns,
+            self.subsequent_wfns,
+            self.initial_hunt_hess,
+            self.subsequent_hunt_hess,
+            self.discharge_mrs,
+            self.followup_90d_mrs,
+        ]
+        .iter()
+        .filter(|g| g.is_none())
+        .count()
+    }
+}
+
+/// Validate a single `NeurosurgicalCoherenceRecord` against both hard integrity rules and
+/// study-specific neurosurgical clinical coherence contracts.
+pub fn validate_neurosurgical_record(
+    record: &NeurosurgicalCoherenceRecord,
+) -> Vec<ValidationFailure> {
+    let mut failures = validate_temporal_transitions(&record.temporal);
+    for failure in validate_surgical_window_72h(&record.temporal) {
+        if !failures.contains(&failure) {
+            failures.push(failure);
+        }
+    }
+    failures.extend(validate_grade_progression(
+        &record.temporal.record_id,
+        NeuroGradeScale::Wfns,
+        record.initial_wfns,
+        record.subsequent_wfns,
+        record.documented_acute_intervention,
+    ));
+    failures.extend(validate_grade_progression(
+        &record.temporal.record_id,
+        NeuroGradeScale::HuntHess,
+        record.initial_hunt_hess,
+        record.subsequent_hunt_hess,
+        record.documented_acute_intervention,
+    ));
+    failures.extend(validate_mrs_monotonicity(
+        &record.temporal.record_id,
+        record.discharge_mrs,
+        record.followup_90d_mrs,
+        record.documented_recovery_intervention,
+    ));
+    failures
+}
+
+/// Validate a batch of `NeurosurgicalCoherenceRecord` items, recording every failure and
+/// missingness count without silently dropping any record.
+pub fn validate_neurosurgical_cohort(
+    records: &[NeurosurgicalCoherenceRecord],
+) -> ValidationReport {
+    let mut failures = Vec::new();
+    let mut valid_records = 0usize;
+    let mut rejected_records = 0usize;
+    let mut missing_timestamp_count = 0usize;
+    let mut missing_grade_count = 0usize;
+
+    for record in records {
+        missing_timestamp_count += record.temporal.missing_timestamp_count();
+        missing_grade_count += record.missing_grade_count();
+        let rec_failures = validate_neurosurgical_record(record);
+        if rec_failures.is_empty() {
+            valid_records += 1;
+        } else {
+            rejected_records += 1;
+            failures.extend(rec_failures);
+        }
+    }
+
+    let integrity_failure_count = failures
+        .iter()
+        .filter(|f| f.category == ValidationCategory::Integrity)
+        .count();
+    let plausibility_failure_count = failures
+        .iter()
+        .filter(|f| f.category == ValidationCategory::Plausibility)
+        .count();
+
+    ValidationReport {
+        total_records: records.len(),
+        valid_records,
+        rejected_records,
+        integrity_failure_count,
+        plausibility_failure_count,
+        missing_timestamp_count,
+        missing_grade_count,
+        failures,
+    }
+}
+
+/// Single time-to-event observation for survival analysis.
+/// `time` is in nonnegative units (e.g., hours or days from index/admission).
+/// `event_occurred` is `true` if the event (e.g., death) occurred at `time`, or `false` if right-censored.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SurvivalObservation {
+    pub record_id: String,
+    pub time: Option<f64>,
+    pub event_occurred: Option<bool>,
+}
+
+impl SurvivalObservation {
+    /// Parse a survival observation from raw string tokens (`""` and `"NA"` -> `None`).
+    /// Never infers missing time or event status.
+    pub fn from_raw_strings(
+        record_id: impl Into<String>,
+        time_raw: &str,
+        event_raw: &str,
+    ) -> Result<Self, Vec<ValidationFailure>> {
+        let record_id = record_id.into();
+        let mut failures = Vec::new();
+
+        let time = match parse_optional_f64(time_raw, "survival_time") {
+            Ok(OptionalField::Observed(t)) => Some(t),
+            Ok(OptionalField::Missing) => None,
+            Err(msg) => {
+                failures.push(ValidationFailure {
+                    record_id: record_id.clone(),
+                    category: ValidationCategory::Integrity,
+                    rule: "survival_time_token".into(),
+                    message: msg,
+                });
+                None
+            }
+        };
+
+        let trimmed_event = event_raw.trim();
+        let event_occurred = if trimmed_event.is_empty() || trimmed_event.eq_ignore_ascii_case("NA")
+        {
+            None
+        } else {
+            match trimmed_event.to_ascii_lowercase().as_str() {
+                "1" | "true" | "event" | "dead" | "deceased" => Some(true),
+                "0" | "false" | "censored" | "alive" => Some(false),
+                _ => {
+                    failures.push(ValidationFailure {
+                        record_id: record_id.clone(),
+                        category: ValidationCategory::Integrity,
+                        rule: "survival_event_token".into(),
+                        message: format!(
+                            "invalid survival event token '{trimmed_event}' for record '{record_id}'"
+                        ),
+                    });
+                    None
+                }
+            }
+        };
+
+        if failures.is_empty() {
+            Ok(Self {
+                record_id,
+                time,
+                event_occurred,
+            })
+        } else {
+            Err(failures)
+        }
+    }
+}
+
+/// Step point on a Kaplan-Meier survival curve.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct KaplanMeierPoint {
+    pub time: f64,
+    pub at_risk: usize,
+    pub events: usize,
+    pub censored: usize,
+    pub survival_prob: f64,
+    pub greenwood_se: f64,
+}
+
+/// Estimated Kaplan-Meier survival distribution and summary statistics for a cohort.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct KaplanMeierCurve {
+    pub total_records: usize,
+    pub evaluable_records: usize,
+    pub missing_records: usize,
+    pub total_events: usize,
+    pub total_censored: usize,
+    pub restricted_mean_survival_time: f64,
+    pub median_survival_time: Option<f64>,
+    pub points: Vec<KaplanMeierPoint>,
+    pub failures: Vec<ValidationFailure>,
+}
+
+/// Comparison result between real and synthetic Kaplan-Meier survival distributions.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SurvivalCurveComparison {
+    pub real_curve: KaplanMeierCurve,
+    pub synthetic_curve: KaplanMeierCurve,
+    /// Two-sample Mantel-Haenszel log-rank chi-squared statistic (1 degree of freedom).
+    pub log_rank_statistic: f64,
+    /// Two-sample log-rank p-value.
+    pub log_rank_pvalue: f64,
+    /// Maximum absolute difference between the two step survival functions across all observed times.
+    pub max_survival_difference: f64,
+    /// Absolute difference in restricted mean survival time (RMST) evaluated up to the common horizon.
+    pub rmst_difference: f64,
+}
+
+/// Compute the Kaplan-Meier survival curve for a cohort of `SurvivalObservation` records.
+///
+/// - Records with missing (`None`) time or event status are counted in `missing_records` and not
+///   inferred or treated as zero-time events.
+/// - Negative or non-finite times are recorded as `ValidationCategory::Integrity` failures.
+pub fn compute_kaplan_meier(
+    observations: &[SurvivalObservation],
+) -> Result<KaplanMeierCurve, Error> {
+    let mut failures = Vec::new();
+    let mut missing_records = 0usize;
+    let mut valid_obs: Vec<(f64, bool)> = Vec::new();
+
+    for obs in observations {
+        if obs.record_id.trim().is_empty() {
+            failures.push(ValidationFailure {
+                record_id: obs.record_id.clone(),
+                category: ValidationCategory::Integrity,
+                rule: "survival_record_id".into(),
+                message: "survival observation has empty record_id".into(),
+            });
+            continue;
+        }
+        match (obs.time, obs.event_occurred) {
+            (None, _) | (_, None) => {
+                missing_records += 1;
+            }
+            (Some(t), Some(ev)) => {
+                if !t.is_finite() || t < 0.0 {
+                    failures.push(ValidationFailure {
+                        record_id: obs.record_id.clone(),
+                        category: ValidationCategory::Integrity,
+                        rule: "survival_time_nonnegative".into(),
+                        message: format!(
+                            "survival time must be finite and nonnegative, got {t}"
+                        ),
+                    });
+                } else {
+                    valid_obs.push((t, ev));
+                }
+            }
+        }
+    }
+
+    if valid_obs.is_empty() {
+        return Err(Error::Input(
+            "Kaplan-Meier estimation requires at least one valid non-missing observation".into(),
+        ));
+    }
+
+    valid_obs.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let evaluable_records = valid_obs.len();
+    let mut points = Vec::new();
+    let mut at_risk = evaluable_records;
+    let mut survival_prob = 1.0_f64;
+    let mut greenwood_sum = 0.0_f64;
+    let mut total_events = 0usize;
+    let mut total_censored = 0usize;
+
+    let mut idx = 0usize;
+    while idx < valid_obs.len() {
+        let current_time = valid_obs[idx].0;
+        let mut d_i = 0usize;
+        let mut c_i = 0usize;
+        while idx < valid_obs.len() && valid_obs[idx].0 == current_time {
+            if valid_obs[idx].1 {
+                d_i += 1;
+            } else {
+                c_i += 1;
+            }
+            idx += 1;
+        }
+
+        total_events += d_i;
+        total_censored += c_i;
+
+        if d_i > 0 && at_risk > 0 {
+            let n_f = at_risk as f64;
+            let d_f = d_i as f64;
+            survival_prob *= 1.0 - (d_f / n_f);
+            if at_risk > d_i {
+                greenwood_sum += d_f / (n_f * (n_f - d_f));
+            }
+        }
+        let greenwood_se = if survival_prob > 0.0 {
+            survival_prob * greenwood_sum.sqrt()
+        } else {
+            0.0
+        };
+
+        points.push(KaplanMeierPoint {
+            time: current_time,
+            at_risk,
+            events: d_i,
+            censored: c_i,
+            survival_prob,
+            greenwood_se,
+        });
+
+        at_risk = at_risk.saturating_sub(d_i + c_i);
+    }
+
+    let max_time = points.last().map(|p| p.time).unwrap_or(0.0);
+    let restricted_mean_survival_time = integrate_km_step(&points, max_time);
+    let median_survival_time = points
+        .iter()
+        .find(|p| p.survival_prob <= 0.5)
+        .map(|p| p.time);
+
+    Ok(KaplanMeierCurve {
+        total_records: observations.len(),
+        evaluable_records,
+        missing_records,
+        total_events,
+        total_censored,
+        restricted_mean_survival_time,
+        median_survival_time,
+        points,
+        failures,
+    })
+}
+
+fn evaluate_km_at(points: &[KaplanMeierPoint], t: f64) -> f64 {
+    let mut surv = 1.0;
+    for pt in points {
+        if pt.time <= t {
+            surv = pt.survival_prob;
+        } else {
+            break;
+        }
+    }
+    surv
+}
+
+fn integrate_km_step(points: &[KaplanMeierPoint], horizon: f64) -> f64 {
+    if horizon <= 0.0 {
+        return 0.0;
+    }
+    let mut area = 0.0;
+    let mut prev_t = 0.0;
+    let mut prev_s = 1.0;
+    for pt in points {
+        if pt.time >= horizon {
+            area += (horizon - prev_t) * prev_s;
+            prev_t = horizon;
+            break;
+        }
+        if pt.time > prev_t {
+            area += (pt.time - prev_t) * prev_s;
+            prev_t = pt.time;
+        }
+        prev_s = pt.survival_prob;
+    }
+    if prev_t < horizon {
+        area += (horizon - prev_t) * prev_s;
+    }
+    area
+}
+
+/// Compare survival distributions between real and synthetic cohorts using Kaplan-Meier
+/// estimation, the Mantel-Haenszel log-rank test, supremum survival gap, and RMST difference.
+pub fn compare_survival_curves(
+    real_observations: &[SurvivalObservation],
+    synthetic_observations: &[SurvivalObservation],
+) -> Result<SurvivalCurveComparison, Error> {
+    let real_curve = compute_kaplan_meier(real_observations)?;
+    let synthetic_curve = compute_kaplan_meier(synthetic_observations)?;
+
+    if !real_curve.failures.is_empty() || !synthetic_curve.failures.is_empty() {
+        return Err(Error::Input(
+            "cannot compare survival curves when integrity failures are present in observations"
+                .into(),
+        ));
+    }
+
+    // Collect all unique observed times across both cohorts for step comparison and log-rank test.
+    let mut all_times: BTreeSet<u64> = BTreeSet::new();
+    for pt in &real_curve.points {
+        all_times.insert(pt.time.to_bits());
+    }
+    for pt in &synthetic_curve.points {
+        all_times.insert(pt.time.to_bits());
+    }
+
+    let mut ordered_times: Vec<f64> = all_times.into_iter().map(f64::from_bits).collect();
+    ordered_times.sort_by(|a, b| a.total_cmp(b));
+
+    let mut o1_minus_e1 = 0.0_f64;
+    let mut variance_sum = 0.0_f64;
+    let mut max_survival_difference = 0.0_f64;
+
+    // Map time bits to (at_risk, events, censored) for each curve.
+    let mut n1 = real_curve.evaluable_records;
+    let mut n2 = synthetic_curve.evaluable_records;
+    let mut i1 = 0usize;
+    let mut i2 = 0usize;
+
+    for &t in &ordered_times {
+        let mut d1 = 0usize;
+        let mut c1 = 0usize;
+        if i1 < real_curve.points.len() && real_curve.points[i1].time == t {
+            n1 = real_curve.points[i1].at_risk;
+            d1 = real_curve.points[i1].events;
+            c1 = real_curve.points[i1].censored;
+            i1 += 1;
+        }
+
+        let mut d2 = 0usize;
+        let mut c2 = 0usize;
+        if i2 < synthetic_curve.points.len() && synthetic_curve.points[i2].time == t {
+            n2 = synthetic_curve.points[i2].at_risk;
+            d2 = synthetic_curve.points[i2].events;
+            c2 = synthetic_curve.points[i2].censored;
+            i2 += 1;
+        }
+
+        let n = n1 + n2;
+        let d = d1 + d2;
+        if n > 1 && d > 0 {
+            let n_f = n as f64;
+            let n1_f = n1 as f64;
+            let n2_f = n2 as f64;
+            let d_f = d as f64;
+            let e1 = n1_f * d_f / n_f;
+            let v = (n1_f * n2_f * d_f * (n_f - d_f)) / (n_f * n_f * (n_f - 1.0));
+            o1_minus_e1 += (d1 as f64) - e1;
+            variance_sum += v;
+        }
+
+        let s1 = evaluate_km_at(&real_curve.points, t);
+        let s2 = evaluate_km_at(&synthetic_curve.points, t);
+        max_survival_difference = max_survival_difference.max((s1 - s2).abs());
+
+        n1 = n1.saturating_sub(d1 + c1);
+        n2 = n2.saturating_sub(d2 + c2);
+    }
+
+    let (log_rank_statistic, log_rank_pvalue) = if variance_sum > 0.0 {
+        let stat = (o1_minus_e1 * o1_minus_e1) / variance_sum;
+        let pval = if stat == 0.0 {
+            1.0
+        } else {
+            let chi2 = ChiSquared::new(1.0)
+                .map_err(|e| Error::Input(format!("chi-squared error: {e}")))?;
+            (1.0 - chi2.cdf(stat)).clamp(0.0, 1.0)
+        };
+        (stat, pval)
+    } else {
+        (0.0, 1.0)
+    };
+
+    let common_horizon = real_curve
+        .points
+        .last()
+        .map(|p| p.time)
+        .unwrap_or(0.0)
+        .min(
+            synthetic_curve
+                .points
+                .last()
+                .map(|p| p.time)
+                .unwrap_or(0.0),
+        );
+    let rmst_real = integrate_km_step(&real_curve.points, common_horizon);
+    let rmst_synth = integrate_km_step(&synthetic_curve.points, common_horizon);
+    let rmst_difference = (rmst_real - rmst_synth).abs();
+
+    Ok(SurvivalCurveComparison {
+        real_curve,
+        synthetic_curve,
+        log_rank_statistic,
+        log_rank_pvalue,
+        max_survival_difference,
+        rmst_difference,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,5 +1168,380 @@ mod tests {
         let mut changed = manifest.clone();
         changed.candidates[1].preprocessing = "different".into();
         assert!(changed.validate().is_err());
+    }
+
+    #[test]
+    fn temporal_transitions_valid_and_invalid_sequences() {
+        // Valid complete chronological sequence: admission (0h) -> surgery (18h) -> discharge (240h) -> 90d follow-up (2160h)
+        let valid = TemporalTransitionRecord {
+            record_id: "fictional-p1".into(),
+            admission_time_hours: Some(0.0),
+            surgery_time_hours: Some(18.0),
+            discharge_time_hours: Some(240.0),
+            followup_90d_time_hours: Some(2160.0),
+        };
+        assert!(validate_temporal_transitions(&valid).is_empty());
+
+        // Invalid: surgery before admission
+        let surgery_before_admission = TemporalTransitionRecord {
+            record_id: "fictional-p2".into(),
+            admission_time_hours: Some(10.0),
+            surgery_time_hours: Some(5.0),
+            discharge_time_hours: Some(240.0),
+            followup_90d_time_hours: Some(2160.0),
+        };
+        let failures = validate_temporal_transitions(&surgery_before_admission);
+        assert!(!failures.is_empty());
+        assert!(failures.iter().all(|f| f.category == ValidationCategory::Integrity));
+        assert!(failures.iter().any(|f| f.rule == "temporal_transition_order"));
+
+        // Invalid: discharge before surgery and 90d follow-up before discharge
+        let out_of_order = TemporalTransitionRecord {
+            record_id: "fictional-p3".into(),
+            admission_time_hours: Some(0.0),
+            surgery_time_hours: Some(48.0),
+            discharge_time_hours: Some(24.0),
+            followup_90d_time_hours: Some(12.0),
+        };
+        let failures = validate_temporal_transitions(&out_of_order);
+        assert!(failures.len() >= 2);
+        assert!(failures
+            .iter()
+            .all(|f| f.category == ValidationCategory::Integrity));
+    }
+
+    #[test]
+    fn temporal_transitions_preserve_missing_timestamps_without_inference() {
+        // Raw strings with blank "" and "NA" must parse as None without inferring timestamps
+        let parsed = TemporalTransitionRecord::from_raw_strings(
+            "fictional-missing-1",
+            "0.0",
+            "NA",
+            "200.0",
+            "",
+        )
+        .unwrap();
+        assert_eq!(parsed.admission_time_hours, Some(0.0));
+        assert_eq!(parsed.surgery_time_hours, None);
+        assert_eq!(parsed.discharge_time_hours, Some(200.0));
+        assert_eq!(parsed.followup_90d_time_hours, None);
+        assert_eq!(parsed.missing_timestamp_count(), 2);
+        assert!(validate_temporal_transitions(&parsed).is_empty());
+        assert!(validate_surgical_window_72h(&parsed).is_empty());
+
+        // Non-adjacent observed timestamps (admission and 90-day follow-up present, surgery and discharge missing)
+        // still enforce chronological ordering when violated:
+        let non_adjacent_violation = TemporalTransitionRecord::from_raw_strings(
+            "fictional-missing-2",
+            "500.0",
+            "",
+            "NA",
+            "100.0",
+        )
+        .unwrap();
+        let failures = validate_temporal_transitions(&non_adjacent_violation);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].category, ValidationCategory::Integrity);
+        assert_eq!(failures[0].rule, "temporal_transition_order");
+
+        // Invalid token in raw string is recorded as an Integrity failure rather than silently treated as missing
+        let bad_token = TemporalTransitionRecord::from_raw_strings(
+            "fictional-bad-token",
+            "0.0",
+            "unknown_time",
+            "120.0",
+            "2160.0",
+        );
+        assert!(bad_token.is_err());
+        let token_failures = bad_token.unwrap_err();
+        assert_eq!(token_failures.len(), 1);
+        assert_eq!(token_failures[0].category, ValidationCategory::Integrity);
+        assert_eq!(token_failures[0].rule, "timestamp_token_integrity");
+    }
+
+    #[test]
+    fn surgical_window_72h_boundary_and_missing_cases() {
+        // Valid: 71.999 hours (< 72h)
+        let under_72h = TemporalTransitionRecord {
+            record_id: "fictional-surg-1".into(),
+            admission_time_hours: Some(10.0),
+            surgery_time_hours: Some(81.999),
+            discharge_time_hours: Some(240.0),
+            followup_90d_time_hours: Some(2160.0),
+        };
+        assert!(validate_surgical_window_72h(&under_72h).is_empty());
+
+        // Boundary condition: exactly 72.0 hours must be rejected (contract requires < 72h)
+        let exactly_72h = TemporalTransitionRecord {
+            record_id: "fictional-surg-boundary".into(),
+            admission_time_hours: Some(10.0),
+            surgery_time_hours: Some(82.0),
+            discharge_time_hours: Some(240.0),
+            followup_90d_time_hours: Some(2160.0),
+        };
+        let failures_72h = validate_surgical_window_72h(&exactly_72h);
+        assert_eq!(failures_72h.len(), 1);
+        assert_eq!(failures_72h[0].category, ValidationCategory::Plausibility);
+        assert_eq!(failures_72h[0].rule, "surgical_window_under_72h");
+
+        // Over 72h: 96.0 hours
+        let over_72h = TemporalTransitionRecord {
+            record_id: "fictional-surg-late".into(),
+            admission_time_hours: Some(0.0),
+            surgery_time_hours: Some(96.0),
+            discharge_time_hours: Some(240.0),
+            followup_90d_time_hours: Some(2160.0),
+        };
+        let failures_late = validate_surgical_window_72h(&over_72h);
+        assert_eq!(failures_late.len(), 1);
+        assert_eq!(failures_late[0].category, ValidationCategory::Plausibility);
+
+        // Surgery timestamp present but admission timestamp missing -> Integrity failure (do not infer admission)
+        let missing_admission = TemporalTransitionRecord {
+            record_id: "fictional-surg-no-adm".into(),
+            admission_time_hours: None,
+            surgery_time_hours: Some(12.0),
+            discharge_time_hours: None,
+            followup_90d_time_hours: None,
+        };
+        let failures_no_adm = validate_surgical_window_72h(&missing_admission);
+        assert_eq!(failures_no_adm.len(), 1);
+        assert_eq!(failures_no_adm[0].category, ValidationCategory::Integrity);
+        assert_eq!(
+            failures_no_adm[0].rule,
+            "surgical_window_requires_admission_timestamp"
+        );
+    }
+
+    #[test]
+    fn wfns_and_hunt_hess_progression_contracts() {
+        // Stable or worsening grade without intervention is valid (initial <= subsequent)
+        assert!(validate_grade_progression(
+            "fictional-g1",
+            NeuroGradeScale::Wfns,
+            Some(2),
+            Some(2),
+            false
+        )
+        .is_empty());
+        assert!(validate_grade_progression(
+            "fictional-g2",
+            NeuroGradeScale::HuntHess,
+            Some(2),
+            Some(4),
+            false
+        )
+        .is_empty());
+
+        // Spontaneous improvement (initial > subsequent) without documented intervention -> Plausibility failure
+        let wfns_spontaneous = validate_grade_progression(
+            "fictional-g3",
+            NeuroGradeScale::Wfns,
+            Some(4),
+            Some(2),
+            false,
+        );
+        assert_eq!(wfns_spontaneous.len(), 1);
+        assert_eq!(
+            wfns_spontaneous[0].category,
+            ValidationCategory::Plausibility
+        );
+        assert_eq!(wfns_spontaneous[0].rule, "wfns_progression_monotonicity");
+
+        let hh_spontaneous = validate_grade_progression(
+            "fictional-g4",
+            NeuroGradeScale::HuntHess,
+            Some(5),
+            Some(3),
+            false,
+        );
+        assert_eq!(hh_spontaneous.len(), 1);
+        assert_eq!(hh_spontaneous[0].category, ValidationCategory::Plausibility);
+        assert_eq!(
+            hh_spontaneous[0].rule,
+            "hunt_hess_progression_monotonicity"
+        );
+
+        // Improvement WITH documented intervention is valid
+        assert!(validate_grade_progression(
+            "fictional-g5",
+            NeuroGradeScale::Wfns,
+            Some(4),
+            Some(2),
+            true
+        )
+        .is_empty());
+
+        // Missing grade is preserved without inference
+        assert!(validate_grade_progression(
+            "fictional-g6",
+            NeuroGradeScale::Wfns,
+            Some(4),
+            None,
+            false
+        )
+        .is_empty());
+
+        // Out-of-bounds grade (0 or 6) is an Integrity failure
+        let invalid_grade = validate_grade_progression(
+            "fictional-g7",
+            NeuroGradeScale::Wfns,
+            Some(0),
+            Some(6),
+            true,
+        );
+        assert_eq!(invalid_grade.len(), 2);
+        assert!(invalid_grade
+            .iter()
+            .all(|f| f.category == ValidationCategory::Integrity));
+    }
+
+    #[test]
+    fn discharge_vs_90d_mrs_monotonicity_contracts() {
+        // Stable or worsening mRS (discharge <= 90d) is valid
+        assert!(validate_mrs_monotonicity("fictional-m1", Some(3), Some(3), false).is_empty());
+        assert!(validate_mrs_monotonicity("fictional-m2", Some(3), Some(5), false).is_empty());
+
+        // Spontaneous recovery (discharge > 90d) without documented intervention -> Plausibility failure
+        let spontaneous_recovery =
+            validate_mrs_monotonicity("fictional-m3", Some(4), Some(2), false);
+        assert_eq!(spontaneous_recovery.len(), 1);
+        assert_eq!(
+            spontaneous_recovery[0].category,
+            ValidationCategory::Plausibility
+        );
+        assert_eq!(
+            spontaneous_recovery[0].rule,
+            "mrs_discharge_to_90d_monotonicity"
+        );
+
+        // Recovery WITH documented intervention is allowed for non-deceased patients
+        assert!(validate_mrs_monotonicity("fictional-m4", Some(4), Some(2), true).is_empty());
+
+        // Death at discharge (mRS 6) followed by mRS < 6 at 90d is an Integrity failure even with intervention
+        let impossible_resurrection =
+            validate_mrs_monotonicity("fictional-m5", Some(6), Some(5), true);
+        assert_eq!(impossible_resurrection.len(), 1);
+        assert_eq!(
+            impossible_resurrection[0].category,
+            ValidationCategory::Integrity
+        );
+        assert_eq!(
+            impossible_resurrection[0].rule,
+            "mrs_death_irreversibility"
+        );
+
+        // Missing 90-day mRS is preserved and never inferred from discharge mRS
+        assert!(validate_mrs_monotonicity("fictional-m6", Some(6), None, false).is_empty());
+
+        // Out-of-range mRS (> 6) is an Integrity failure
+        let out_of_range = validate_mrs_monotonicity("fictional-m7", Some(7), Some(2), false);
+        assert_eq!(out_of_range.len(), 1);
+        assert_eq!(out_of_range[0].category, ValidationCategory::Integrity);
+    }
+
+    #[test]
+    fn cohort_validation_records_all_failures_without_discarding() {
+        let records = vec![
+            NeurosurgicalCoherenceRecord {
+                temporal: TemporalTransitionRecord {
+                    record_id: "fictional-cohort-valid".into(),
+                    admission_time_hours: Some(0.0),
+                    surgery_time_hours: Some(24.0),
+                    discharge_time_hours: Some(240.0),
+                    followup_90d_time_hours: Some(2160.0),
+                },
+                initial_wfns: Some(3),
+                subsequent_wfns: Some(3),
+                initial_hunt_hess: Some(3),
+                subsequent_hunt_hess: None,
+                documented_acute_intervention: false,
+                discharge_mrs: Some(3),
+                followup_90d_mrs: Some(3),
+                documented_recovery_intervention: false,
+            },
+            NeurosurgicalCoherenceRecord {
+                temporal: TemporalTransitionRecord {
+                    record_id: "fictional-cohort-invalid".into(),
+                    admission_time_hours: Some(0.0),
+                    surgery_time_hours: Some(72.0), // boundary >= 72h plausibility failure
+                    discharge_time_hours: Some(48.0), // discharge < surgery integrity failure
+                    followup_90d_time_hours: None,
+                },
+                initial_wfns: Some(4),
+                subsequent_wfns: Some(1), // spontaneous improvement plausibility failure
+                initial_hunt_hess: None,
+                subsequent_hunt_hess: None,
+                documented_acute_intervention: false,
+                discharge_mrs: Some(4),
+                followup_90d_mrs: Some(2), // spontaneous mRS recovery plausibility failure
+                documented_recovery_intervention: false,
+            },
+        ];
+
+        let report = validate_neurosurgical_cohort(&records);
+        assert_eq!(report.total_records, 2);
+        assert_eq!(report.valid_records, 1);
+        assert_eq!(report.rejected_records, 1);
+        assert_eq!(report.integrity_failure_count, 1);
+        assert_eq!(report.plausibility_failure_count, 3);
+        assert_eq!(report.missing_timestamp_count, 1);
+        assert_eq!(report.missing_grade_count, 3);
+        assert_eq!(report.failures.len(), 4);
+    }
+
+    #[test]
+    fn kaplan_meier_survival_curve_comparison_valid_and_divergent() {
+        let real_cohort = vec![
+            SurvivalObservation::from_raw_strings("r1", "10.0", "1").unwrap(),
+            SurvivalObservation::from_raw_strings("r2", "20.0", "1").unwrap(),
+            SurvivalObservation::from_raw_strings("r3", "30.0", "0").unwrap(),
+            SurvivalObservation::from_raw_strings("r4", "40.0", "1").unwrap(),
+            SurvivalObservation::from_raw_strings("r5", "50.0", "0").unwrap(),
+            SurvivalObservation::from_raw_strings("r6", "NA", "0").unwrap(), // missing time preserved
+        ];
+
+        // Identical evaluable distribution
+        let synth_identical = real_cohort.clone();
+        let cmp_same = compare_survival_curves(&real_cohort, &synth_identical).unwrap();
+        assert_eq!(cmp_same.real_curve.total_records, 6);
+        assert_eq!(cmp_same.real_curve.evaluable_records, 5);
+        assert_eq!(cmp_same.real_curve.missing_records, 1);
+        assert_eq!(cmp_same.real_curve.total_events, 3);
+        assert_eq!(cmp_same.real_curve.total_censored, 2);
+        assert!((cmp_same.log_rank_statistic - 0.0).abs() < 1e-12);
+        assert!((cmp_same.log_rank_pvalue - 1.0).abs() < 1e-12);
+        assert!((cmp_same.max_survival_difference - 0.0).abs() < 1e-12);
+        assert!((cmp_same.rmst_difference - 0.0).abs() < 1e-12);
+
+        // Divergent synthetic cohort (early high mortality vs late survival)
+        let real_large: Vec<SurvivalObservation> = (0..20)
+            .map(|i| SurvivalObservation {
+                record_id: format!("real-{i}"),
+                time: Some(80.0 + i as f64),
+                event_occurred: Some(i % 2 == 0),
+            })
+            .collect();
+        let synth_early_deaths: Vec<SurvivalObservation> = (0..20)
+            .map(|i| SurvivalObservation {
+                record_id: format!("synth-{i}"),
+                time: Some(2.0 + (i % 5) as f64),
+                event_occurred: Some(true),
+            })
+            .collect();
+
+        let cmp_diff = compare_survival_curves(&real_large, &synth_early_deaths).unwrap();
+        assert!(cmp_diff.log_rank_statistic > 10.0);
+        assert!(cmp_diff.log_rank_pvalue < 0.005);
+        assert!(cmp_diff.max_survival_difference > 0.8);
+        assert_eq!(cmp_diff.synthetic_curve.median_survival_time, Some(4.0));
+
+        // Negative survival time is recorded as an Integrity failure and rejected by comparison
+        let invalid_obs = vec![SurvivalObservation {
+            record_id: "bad-time".into(),
+            time: Some(-5.0),
+            event_occurred: Some(true),
+        }];
+        assert!(compute_kaplan_meier(&invalid_obs).is_err());
     }
 }

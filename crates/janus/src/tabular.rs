@@ -4515,12 +4515,11 @@ fn load_numeric_csv(path: &Path) -> Result<NumericTable, Box<dyn Error>> {
     if rows.is_empty() {
         return Err(format!("dataset is empty (0 rows): {}", path.display()).into());
     }
-    let ncols = headers.len();
     let nrows = rows.len();
     let mut numeric_cols = Vec::new();
     let mut col_values: Vec<Vec<f64>> = Vec::new();
 
-    for col_idx in 0..ncols {
+    for (col_idx, header) in headers.iter().enumerate() {
         let mut parsed = Vec::with_capacity(nrows);
         let mut all_numeric = true;
         let mut has_non_missing = false;
@@ -4542,7 +4541,7 @@ fn load_numeric_csv(path: &Path) -> Result<NumericTable, Box<dyn Error>> {
             }
         }
         if all_numeric && has_non_missing {
-            numeric_cols.push(headers[col_idx].clone());
+            numeric_cols.push(header.clone());
             col_values.push(parsed);
         }
     }
