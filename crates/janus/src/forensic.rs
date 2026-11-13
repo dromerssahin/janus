@@ -67,7 +67,11 @@ pub fn kolmogorov_smirnov_test(
     synthetic: &[f64],
 ) -> Result<DistributionalTest, Error> {
     let mut r: Vec<f64> = real.iter().copied().filter(|x| x.is_finite()).collect();
-    let mut s: Vec<f64> = synthetic.iter().copied().filter(|x| x.is_finite()).collect();
+    let mut s: Vec<f64> = synthetic
+        .iter()
+        .copied()
+        .filter(|x| x.is_finite())
+        .collect();
     if r.is_empty() || s.is_empty() {
         return Err(Error::Input(format!(
             "KS test requires non-empty finite samples for '{variable_name}'"
@@ -217,7 +221,10 @@ pub fn correlation_distance(
         .map_err(|e| Error::Input(format!("synthetic correlation failed: {e}")))?;
 
     let diff = &c_real - &c_synth;
-    let frobenius_norm = diff.mapv(|x| if x.is_finite() { x * x } else { 0.0 }).sum().sqrt();
+    let frobenius_norm = diff
+        .mapv(|x| if x.is_finite() { x * x } else { 0.0 })
+        .sum()
+        .sqrt();
     let normalized_distance = frobenius_norm / ((n_vars * n_vars) as f64).sqrt();
 
     Ok(CorrelationDistance {
@@ -280,8 +287,9 @@ pub fn train_discriminator(
     }
 
     let total = n_real + n_synth;
-    let combined_x = ndarray::concatenate(Axis(0), &[real_features.view(), synthetic_features.view()])
-        .map_err(|e| Error::Input(format!("failed to concatenate features: {e}")))?;
+    let combined_x =
+        ndarray::concatenate(Axis(0), &[real_features.view(), synthetic_features.view()])
+            .map_err(|e| Error::Input(format!("failed to concatenate features: {e}")))?;
     let mut labels = Vec::with_capacity(total);
     labels.extend(std::iter::repeat_n(0usize, n_real));
     labels.extend(std::iter::repeat_n(1usize, n_synth));
@@ -294,7 +302,9 @@ pub fn train_discriminator(
     let n_train = n_train.clamp(1, total.saturating_sub(1));
     let n_test = total - n_train;
     if n_test == 0 {
-        return Err(Error::Input("discriminator requires at least 2 samples for 80/20 split".into()));
+        return Err(Error::Input(
+            "discriminator requires at least 2 samples for 80/20 split".into(),
+        ));
     }
 
     let train_idx = &indices[..n_train];
@@ -429,12 +439,7 @@ mod tests {
     fn test_correlation_distance_zero() {
         let mat = Array2::from_shape_vec(
             (4, 3),
-            vec![
-                1.0, 2.0, 3.0,
-                2.0, 4.0, 5.0,
-                3.0, 6.0, 8.0,
-                4.0, 8.0, 9.0,
-            ],
+            vec![1.0, 2.0, 3.0, 2.0, 4.0, 5.0, 3.0, 6.0, 8.0, 4.0, 8.0, 9.0],
         )
         .unwrap();
         let dist = correlation_distance(&mat, &mat).unwrap();

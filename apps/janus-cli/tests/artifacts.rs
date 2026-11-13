@@ -1365,3 +1365,139 @@ fn flat_descriptive_requires_source_config_and_output_under_datasets() {
     fs::remove_file(source).unwrap();
     fs::remove_file(config).unwrap();
 }
+
+#[test]
+fn audit_reproducibility_cli_verifies_lockfile_platform_splits_and_modes() {
+    let dir = std::env::temp_dir().join(format!(
+        "janus-audit-reproducibility-test-{}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+
+    let lockfile_hash = janus::coherence::cargo_lock_sha256();
+    let holdout_hash =
+        janus::coherence::sha256_fingerprint(b"fictional-holdout-fixture-allocation-v1");
+
+    let valid_manifest_path = dir.join("run_manifest.json");
+    let splits_path = dir.join("split_manifest.json");
+    let mismatched_lock_path = dir.join("mismatched_lock_manifest.json");
+    let platform_diff_path = dir.join("platform_diff_manifest.json");
+
+    let valid_manifest = format!(
+        r#"{{
+  "schema_version": "1",
+  "lockfile_hash": "{lockfile_hash}",
+  "platform": {{
+    "os": "{}",
+    "arch": "{}"
+  }},
+  "fingerprints": {{
+    "holdout_fingerprint": "{holdout_hash}"
+  }},
+  "software": {{
+    "package_version": "{}",
+    "dependencies": {{
+      "serde": "1",
+      "sha2": "0.10"
+    }}
+  }}
+}}"#,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        env!("CARGO_PKG_VERSION")
+    );
+    fs::write(&valid_manifest_path, valid_manifest).unwrap();
+
+    let splits_manifest = format!(
+        r#"{{
+  "schema_version": "1",
+  "holdout_fingerprint": "{holdout_hash}"
+}}"#
+    );
+    fs::write(&splits_path, splits_manifest).unwrap();
+
+    // 1. Valid fictional manifest + splits in strict mode -> exit 0, reproducible: true
+    let out_valid = Command::new(env!("CARGO_BIN_EXE_janus-cli"))
+        .args([
+            "audit-reproducibility",
+            "--manifest",
+            valid_manifest_path.to_str().unwrap(),
+            "--splits",
+            splits_path.to_str().unwrap(),
+            "--strict",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_valid.status.success());
+    let report_valid: janus::coherence::ReproducibilityAuditReport =
+        serde_yaml::from_slice(&out_valid.stdout).unwrap();
+    assert!(report_valid.reproducible);
+    assert!(report_valid.warnings.is_empty());
+    assert_eq!(report_valid.checks.len(), 4);
+    assert!(report_valid.checks.iter().all(|c| c.passed));
+
+    // 2. Mismatched lockfile hash in strict mode -> exit 1 with specific mismatch details
+    let mismatched_lock = format!(
+        r#"{{
+  "schema_version": "1",
+  "lockfile_hash": "sha256:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+  "platform": {{
+    "os": "{}",
+    "arch": "{}"
+  }}
+}}"#,
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    fs::write(&mismatched_lock_path, mismatched_lock).unwrap();
+
+    let out_bad_lock = Command::new(env!("CARGO_BIN_EXE_janus-cli"))
+        .args([
+            "audit-reproducibility",
+            "--manifest",
+            mismatched_lock_path.to_str().unwrap(),
+            "--strict",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_bad_lock.status.code(), Some(1));
+    let report_bad_lock: janus::coherence::ReproducibilityAuditReport =
+        serde_yaml::from_slice(&out_bad_lock.stdout).unwrap();
+    assert!(!report_bad_lock.reproducible);
+    assert!(report_bad_lock
+        .warnings
+        .iter()
+        .any(|w| w.contains("lockfile_fingerprint mismatch")));
+    let stderr_bad_lock = String::from_utf8_lossy(&out_bad_lock.stderr);
+    assert!(stderr_bad_lock.contains("lockfile_fingerprint mismatch"));
+
+    // 3. Warn-only mode with platform differences -> exit 0, warnings populated
+    let platform_diff = format!(
+        r#"{{
+  "schema_version": "1",
+  "lockfile_hash": "{lockfile_hash}",
+  "platform": {{
+    "os": "fictional-os",
+    "arch": "fictional-arch"
+  }}
+}}"#
+    );
+    fs::write(&platform_diff_path, platform_diff).unwrap();
+
+    let out_warn = Command::new(env!("CARGO_BIN_EXE_janus-cli"))
+        .args([
+            "audit-reproducibility",
+            "--manifest",
+            platform_diff_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out_warn.status.success());
+    let report_warn: janus::coherence::ReproducibilityAuditReport =
+        serde_yaml::from_slice(&out_warn.stdout).unwrap();
+    assert!(report_warn.reproducible);
+    assert_eq!(report_warn.warnings.len(), 1);
+    assert!(report_warn.warnings[0].contains("platform_metadata mismatch"));
+
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -4,8 +4,9 @@
 //! encode clinical plausibility rules or infer timing and missingness.
 use crate::Error;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use statrs::distribution::{ChiSquared, ContinuousCDF};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -591,9 +592,7 @@ pub fn validate_mrs_monotonicity(
                     record_id: record_id.into(),
                     category: ValidationCategory::Integrity,
                     rule: "mrs_death_irreversibility".into(),
-                    message: format!(
-                        "discharge mRS is 6 (death) but 90-day mRS is {f_mrs}"
-                    ),
+                    message: format!("discharge mRS is 6 (death) but 90-day mRS is {f_mrs}"),
                 });
             } else if d_mrs > f_mrs && !documented_intervention {
                 failures.push(ValidationFailure {
@@ -680,9 +679,7 @@ pub fn validate_neurosurgical_record(
 
 /// Validate a batch of `NeurosurgicalCoherenceRecord` items, recording every failure and
 /// missingness count without silently dropping any record.
-pub fn validate_neurosurgical_cohort(
-    records: &[NeurosurgicalCoherenceRecord],
-) -> ValidationReport {
+pub fn validate_neurosurgical_cohort(records: &[NeurosurgicalCoherenceRecord]) -> ValidationReport {
     let mut failures = Vec::new();
     let mut valid_records = 0usize;
     let mut rejected_records = 0usize;
@@ -863,9 +860,7 @@ pub fn compute_kaplan_meier(
                         record_id: obs.record_id.clone(),
                         category: ValidationCategory::Integrity,
                         rule: "survival_time_nonnegative".into(),
-                        message: format!(
-                            "survival time must be finite and nonnegative, got {t}"
-                        ),
+                        message: format!("survival time must be finite and nonnegative, got {t}"),
                     });
                 } else {
                     valid_obs.push((t, ev));
@@ -1087,13 +1082,7 @@ pub fn compare_survival_curves(
         .last()
         .map(|p| p.time)
         .unwrap_or(0.0)
-        .min(
-            synthetic_curve
-                .points
-                .last()
-                .map(|p| p.time)
-                .unwrap_or(0.0),
-        );
+        .min(synthetic_curve.points.last().map(|p| p.time).unwrap_or(0.0));
     let rmst_real = integrate_km_step(&real_curve.points, common_horizon);
     let rmst_synth = integrate_km_step(&synthetic_curve.points, common_horizon);
     let rmst_difference = (rmst_real - rmst_synth).abs();
@@ -1105,6 +1094,522 @@ pub fn compare_survival_curves(
         log_rank_pvalue,
         max_survival_difference,
         rmst_difference,
+    })
+}
+
+/// Compute a canonical `sha256:<hex>` fingerprint over arbitrary bytes.
+pub fn sha256_fingerprint(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    format!("sha256:{digest:x}")
+}
+
+/// Compute the SHA-256 fingerprint (`sha256:<hex>`) of the workspace `Cargo.lock`.
+pub fn cargo_lock_sha256() -> String {
+    sha256_fingerprint(include_bytes!("../../../Cargo.lock"))
+}
+
+/// Extract resolved versions of key dependencies from the workspace `Cargo.lock`.
+pub fn cargo_lock_dependency_versions() -> BTreeMap<String, String> {
+    const KEY_DEPS: &[&str] = &[
+        "arrow-array",
+        "clap",
+        "csv",
+        "duckdb",
+        "linfa",
+        "linfa-logistic",
+        "ndarray",
+        "parquet",
+        "rand",
+        "serde",
+        "serde_json",
+        "serde_yaml",
+        "sha2",
+        "statrs",
+        "thiserror",
+    ];
+    let key_set: HashSet<&str> = KEY_DEPS.iter().copied().collect();
+    let lock_text = include_str!("../../../Cargo.lock");
+    let mut versions = BTreeMap::new();
+    let mut current_name: Option<String> = None;
+    for line in lock_text.lines() {
+        let trimmed = line.trim();
+        if trimmed == "[[package]]" {
+            current_name = None;
+        } else if let Some(rest) = trimmed.strip_prefix("name = ") {
+            let name = rest.trim_matches('"');
+            if key_set.contains(name) {
+                current_name = Some(name.to_string());
+            } else {
+                current_name = None;
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("version = ") {
+            if let Some(name) = current_name.take() {
+                let version = rest.trim_matches('"').to_string();
+                versions.entry(name).or_insert(version);
+            }
+        }
+    }
+    versions
+}
+
+/// Single check entry in a [`ReproducibilityAuditReport`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReproducibilityCheck {
+    pub name: String,
+    pub passed: bool,
+    pub status: String,
+    pub expected: String,
+    pub actual: String,
+    pub message: String,
+}
+
+/// Output report produced by `janus-cli audit-reproducibility`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReproducibilityAuditReport {
+    pub reproducible: bool,
+    pub checks: Vec<ReproducibilityCheck>,
+    pub warnings: Vec<String>,
+}
+
+fn normalize_hash_token(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("SHA256:"))
+        .unwrap_or(trimmed);
+    stripped.to_ascii_lowercase()
+}
+
+fn lookup_str<'a>(value: &'a serde_json::Value, paths: &[&[&str]]) -> Option<&'a str> {
+    for path in paths {
+        let mut cur = value;
+        let mut found = true;
+        for &segment in *path {
+            if let Some(next) = cur.get(segment) {
+                cur = next;
+            } else {
+                found = false;
+                break;
+            }
+        }
+        if found {
+            if let Some(s) = cur.as_str() {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn lookup_object<'a>(
+    value: &'a serde_json::Value,
+    paths: &[&[&str]],
+) -> Option<&'a serde_json::Map<String, serde_json::Value>> {
+    for path in paths {
+        let mut cur = value;
+        let mut found = true;
+        for &segment in *path {
+            if let Some(next) = cur.get(segment) {
+                cur = next;
+            } else {
+                found = false;
+                break;
+            }
+        }
+        if found {
+            if let Some(map) = cur.as_object() {
+                return Some(map);
+            }
+        }
+    }
+    None
+}
+
+/// Audit a run manifest JSON value (and optional split manifest) against the current replay environment.
+///
+/// Validation checks:
+/// 1. `lockfile_fingerprint`: matches current `Cargo.lock` SHA-256 hash.
+/// 2. `platform_metadata`: compares OS and CPU architecture against manifest (warns if different in non-strict mode).
+/// 3. `split_fingerprint`: if `splits_value` is provided, verifies holdout / patient-allocation fingerprint matches manifest.
+/// 4. `software_versions`: reports current Rust toolchain, package version, and key dependency versions vs manifest.
+pub fn audit_reproducibility(
+    manifest_value: &serde_json::Value,
+    splits_value: Option<&serde_json::Value>,
+    strict: bool,
+) -> Result<ReproducibilityAuditReport, Error> {
+    if !manifest_value.is_object() {
+        return Err(Error::Input("run manifest must be a JSON object".into()));
+    }
+
+    let mut checks = Vec::new();
+    let mut warnings = Vec::new();
+    let mut hard_failure = false;
+
+    // 1. Lockfile fingerprint check (SHA-256 of Cargo.lock)
+    let actual_lock = cargo_lock_sha256();
+    let expected_lock_opt = lookup_str(
+        manifest_value,
+        &[
+            &["lockfile_hash"],
+            &["lockfile_fingerprint"],
+            &["dependency_lock_fingerprint"],
+            &["fingerprints", "lockfile_hash"],
+            &["fingerprints", "lockfile_fingerprint"],
+            &["fingerprints", "dependency_lock_fingerprint"],
+            &["software", "lockfile_hash"],
+            &["software", "lockfile_fingerprint"],
+            &["software", "dependency_lock_fingerprint"],
+        ],
+    );
+    let (lock_passed, expected_lock_str, lock_msg) = match expected_lock_opt {
+        Some(exp) if normalize_hash_token(exp) == normalize_hash_token(&actual_lock) => (
+            true,
+            exp.to_string(),
+            "Cargo.lock SHA-256 fingerprint matches manifest".to_string(),
+        ),
+        Some(exp) => (
+            false,
+            exp.to_string(),
+            format!(
+                "lockfile_fingerprint mismatch: manifest recorded '{exp}', current Cargo.lock is '{actual_lock}'"
+            ),
+        ),
+        None => (
+            false,
+            "missing".to_string(),
+            format!(
+                "lockfile_fingerprint missing in manifest (current Cargo.lock is '{actual_lock}')"
+            ),
+        ),
+    };
+    if !lock_passed {
+        hard_failure = true;
+        warnings.push(lock_msg.clone());
+    }
+    checks.push(ReproducibilityCheck {
+        name: "lockfile_fingerprint".into(),
+        passed: lock_passed,
+        status: if lock_passed {
+            "pass".into()
+        } else if strict {
+            "fail".into()
+        } else {
+            "warn".into()
+        },
+        expected: expected_lock_str,
+        actual: actual_lock,
+        message: lock_msg,
+    });
+
+    // 2. Platform metadata check (OS, architecture)
+    let actual_os = std::env::consts::OS;
+    let actual_arch = std::env::consts::ARCH;
+    let actual_platform = format!("{actual_os}/{actual_arch}");
+    let expected_os = lookup_str(
+        manifest_value,
+        &[
+            &["platform", "os"],
+            &["platform", "operating_system"],
+            &["environment", "operating_system"],
+            &["environment", "os"],
+            &["software", "operating_system"],
+            &["software", "os"],
+            &["os"],
+            &["operating_system"],
+        ],
+    );
+    let expected_arch = lookup_str(
+        manifest_value,
+        &[
+            &["platform", "arch"],
+            &["platform", "architecture"],
+            &["environment", "architecture"],
+            &["environment", "arch"],
+            &["software", "architecture"],
+            &["software", "arch"],
+            &["arch"],
+            &["architecture"],
+        ],
+    );
+    let expected_platform = format!(
+        "{}/{}",
+        expected_os.unwrap_or("unspecified"),
+        expected_arch.unwrap_or("unspecified")
+    );
+    let platform_passed = expected_os == Some(actual_os) && expected_arch == Some(actual_arch);
+    let platform_msg = if platform_passed {
+        format!("platform metadata matches current environment ({actual_platform})")
+    } else {
+        format!(
+            "platform_metadata mismatch: manifest recorded '{expected_platform}', current environment is '{actual_platform}'"
+        )
+    };
+    if !platform_passed {
+        warnings.push(platform_msg.clone());
+    }
+    checks.push(ReproducibilityCheck {
+        name: "platform_metadata".into(),
+        passed: platform_passed,
+        status: if platform_passed {
+            "pass".into()
+        } else if strict {
+            "fail".into()
+        } else {
+            "warn".into()
+        },
+        expected: expected_platform,
+        actual: actual_platform,
+        message: platform_msg,
+    });
+
+    // 3. Split fingerprint check (if --splits provided)
+    if let Some(splits) = splits_value {
+        if !splits.is_object() {
+            return Err(Error::Input(
+                "split manifest must be a JSON/YAML object".into(),
+            ));
+        }
+        let expected_split_opt = lookup_str(
+            manifest_value,
+            &[
+                &["holdout_fingerprint"],
+                &["holdout_fixture_hash"],
+                &["split_fingerprint"],
+                &["patient_allocation_fingerprint"],
+                &["allocation_fingerprint"],
+                &["reference_fingerprint"],
+                &["fingerprints", "holdout_fingerprint"],
+                &["fingerprints", "holdout_fixture_hash"],
+                &["fingerprints", "split_fingerprint"],
+                &["fingerprints", "patient_allocation_fingerprint"],
+                &["fingerprints", "allocation_fingerprint"],
+                &["fingerprints", "reference_fingerprint"],
+            ],
+        );
+        let actual_split_opt = lookup_str(
+            splits,
+            &[
+                &["holdout_fingerprint"],
+                &["holdout_fixture_hash"],
+                &["patient_allocation_fingerprint"],
+                &["allocation_fingerprint"],
+                &["split_fingerprint"],
+                &["reference_fingerprint"],
+                &["fingerprints", "holdout_fingerprint"],
+                &["fingerprints", "holdout_fixture_hash"],
+                &["fingerprints", "patient_allocation_fingerprint"],
+                &["fingerprints", "allocation_fingerprint"],
+                &["fingerprints", "split_fingerprint"],
+            ],
+        );
+        let (split_passed, exp_str, act_str, split_msg) = match (expected_split_opt, actual_split_opt)
+        {
+            (Some(exp), Some(act))
+                if normalize_hash_token(exp) == normalize_hash_token(act) =>
+            {
+                (
+                    true,
+                    exp.to_string(),
+                    act.to_string(),
+                    "split holdout/allocation fingerprint matches run manifest".to_string(),
+                )
+            }
+            (Some(exp), Some(act)) => (
+                false,
+                exp.to_string(),
+                act.to_string(),
+                format!(
+                    "split_fingerprint mismatch: run manifest expected '{exp}', split manifest recorded '{act}'"
+                ),
+            ),
+            (None, Some(act)) => (
+                false,
+                "missing".to_string(),
+                act.to_string(),
+                format!(
+                    "split_fingerprint missing in run manifest (split manifest recorded '{act}')"
+                ),
+            ),
+            (Some(exp), None) => (
+                false,
+                exp.to_string(),
+                "missing".to_string(),
+                format!(
+                    "split_fingerprint missing in split manifest (run manifest expected '{exp}')"
+                ),
+            ),
+            (None, None) => (
+                false,
+                "missing".to_string(),
+                "missing".to_string(),
+                "split_fingerprint missing in both run manifest and split manifest".to_string(),
+            ),
+        };
+        if !split_passed {
+            hard_failure = true;
+            warnings.push(split_msg.clone());
+        }
+        checks.push(ReproducibilityCheck {
+            name: "split_fingerprint".into(),
+            passed: split_passed,
+            status: if split_passed {
+                "pass".into()
+            } else if strict {
+                "fail".into()
+            } else {
+                "warn".into()
+            },
+            expected: exp_str,
+            actual: act_str,
+            message: split_msg,
+        });
+    }
+
+    // 4. Software versions check (Rust toolchain, package version, key dependency versions)
+    let actual_pkg_version = env!("CARGO_PKG_VERSION");
+    let actual_rustc = option_env!("JANUS_RUSTC").unwrap_or("unavailable");
+    let lock_deps = cargo_lock_dependency_versions();
+    let key_deps_summary = [
+        "serde",
+        "serde_json",
+        "serde_yaml",
+        "rand",
+        "statrs",
+        "sha2",
+    ]
+    .iter()
+    .filter_map(|&k| lock_deps.get(k).map(|v| format!("{k}={v}")))
+    .collect::<Vec<_>>()
+    .join(", ");
+    let actual_software_summary =
+        format!("janus={actual_pkg_version}, rustc={actual_rustc}, deps=[{key_deps_summary}]");
+
+    let expected_pkg_version = lookup_str(
+        manifest_value,
+        &[
+            &["software_version"],
+            &["package_version"],
+            &["software", "package_version"],
+            &["software", "software_version"],
+            &["software", "version"],
+            &["software_versions", "janus"],
+            &["software_versions", "package_version"],
+            &["versions", "janus"],
+        ],
+    );
+    let expected_rustc = lookup_str(
+        manifest_value,
+        &[
+            &["rustc"],
+            &["rust_toolchain"],
+            &["toolchain"],
+            &["software", "rustc"],
+            &["software", "rust_toolchain"],
+            &["software", "toolchain"],
+            &["environment", "rustc"],
+            &["software_versions", "rustc"],
+            &["software_versions", "rust_toolchain"],
+            &["versions", "rustc"],
+        ],
+    );
+    let expected_deps_map = lookup_object(
+        manifest_value,
+        &[
+            &["dependencies"],
+            &["software", "dependencies"],
+            &["software_versions", "dependencies"],
+            &["versions", "dependencies"],
+        ],
+    );
+
+    let mut sw_mismatches = Vec::new();
+    let mut expected_sw_parts = Vec::new();
+
+    if let Some(exp_pkg) = expected_pkg_version {
+        expected_sw_parts.push(format!("janus={exp_pkg}"));
+        if exp_pkg != actual_pkg_version {
+            sw_mismatches.push(format!(
+                "package version mismatch (expected '{exp_pkg}', actual '{actual_pkg_version}')"
+            ));
+        }
+    }
+    if let Some(exp_rustc) = expected_rustc {
+        expected_sw_parts.push(format!("rustc={exp_rustc}"));
+        if exp_rustc != "unavailable"
+            && actual_rustc != "unavailable"
+            && exp_rustc != actual_rustc
+            && !actual_rustc.contains(exp_rustc)
+            && !exp_rustc.contains(actual_rustc)
+        {
+            sw_mismatches.push(format!(
+                "Rust toolchain mismatch (expected '{exp_rustc}', actual '{actual_rustc}')"
+            ));
+        }
+    }
+    if let Some(deps) = expected_deps_map {
+        let mut dep_parts = Vec::new();
+        for (dep_name, dep_val) in deps {
+            if let Some(exp_ver) = dep_val.as_str() {
+                dep_parts.push(format!("{dep_name}={exp_ver}"));
+                match lock_deps.get(dep_name) {
+                    Some(act_ver)
+                        if act_ver == exp_ver || act_ver.starts_with(&format!("{exp_ver}.")) => {}
+                    Some(act_ver) => {
+                        sw_mismatches.push(format!(
+                            "dependency '{dep_name}' version mismatch (expected '{exp_ver}', actual '{act_ver}')"
+                        ));
+                    }
+                    None => {
+                        sw_mismatches.push(format!(
+                            "dependency '{dep_name}' not found in Cargo.lock (expected '{exp_ver}')"
+                        ));
+                    }
+                }
+            }
+        }
+        if !dep_parts.is_empty() {
+            expected_sw_parts.push(format!("deps=[{}]", dep_parts.join(", ")));
+        }
+    }
+
+    let expected_sw_summary = if expected_sw_parts.is_empty() {
+        "unspecified".to_string()
+    } else {
+        expected_sw_parts.join(", ")
+    };
+    let sw_passed = sw_mismatches.is_empty();
+    let sw_msg = if sw_passed {
+        format!("software versions verified ({actual_software_summary})")
+    } else {
+        format!("software_versions mismatch: {}", sw_mismatches.join("; "))
+    };
+    if !sw_passed {
+        warnings.push(sw_msg.clone());
+    }
+    checks.push(ReproducibilityCheck {
+        name: "software_versions".into(),
+        passed: sw_passed,
+        status: if sw_passed {
+            "pass".into()
+        } else if strict {
+            "fail".into()
+        } else {
+            "warn".into()
+        },
+        expected: expected_sw_summary,
+        actual: actual_software_summary,
+        message: sw_msg,
+    });
+
+    let reproducible = !hard_failure && (!strict || warnings.is_empty());
+
+    Ok(ReproducibilityAuditReport {
+        reproducible,
+        checks,
+        warnings,
     })
 }
 
@@ -1192,8 +1697,12 @@ mod tests {
         };
         let failures = validate_temporal_transitions(&surgery_before_admission);
         assert!(!failures.is_empty());
-        assert!(failures.iter().all(|f| f.category == ValidationCategory::Integrity));
-        assert!(failures.iter().any(|f| f.rule == "temporal_transition_order"));
+        assert!(failures
+            .iter()
+            .all(|f| f.category == ValidationCategory::Integrity));
+        assert!(failures
+            .iter()
+            .any(|f| f.rule == "temporal_transition_order"));
 
         // Invalid: discharge before surgery and 90d follow-up before discharge
         let out_of_order = TemporalTransitionRecord {
@@ -1357,10 +1866,7 @@ mod tests {
         );
         assert_eq!(hh_spontaneous.len(), 1);
         assert_eq!(hh_spontaneous[0].category, ValidationCategory::Plausibility);
-        assert_eq!(
-            hh_spontaneous[0].rule,
-            "hunt_hess_progression_monotonicity"
-        );
+        assert_eq!(hh_spontaneous[0].rule, "hunt_hess_progression_monotonicity");
 
         // Improvement WITH documented intervention is valid
         assert!(validate_grade_progression(
@@ -1426,10 +1932,7 @@ mod tests {
             impossible_resurrection[0].category,
             ValidationCategory::Integrity
         );
-        assert_eq!(
-            impossible_resurrection[0].rule,
-            "mrs_death_irreversibility"
-        );
+        assert_eq!(impossible_resurrection[0].rule, "mrs_death_irreversibility");
 
         // Missing 90-day mRS is preserved and never inferred from discharge mRS
         assert!(validate_mrs_monotonicity("fictional-m6", Some(6), None, false).is_empty());
@@ -1543,5 +2046,72 @@ mod tests {
             event_occurred: Some(true),
         }];
         assert!(compute_kaplan_meier(&invalid_obs).is_err());
+    }
+
+    #[test]
+    fn reproducibility_audit_validates_lockfile_platform_splits_and_software() {
+        let lock_hash = cargo_lock_sha256();
+        assert!(lock_hash.starts_with("sha256:"));
+        let manifest = serde_json::json!({
+            "schema_version": "1",
+            "lockfile_hash": lock_hash,
+            "platform": {
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH
+            },
+            "fingerprints": {
+                "holdout_fingerprint": "sha256:fictional-holdout-1234"
+            },
+            "software": {
+                "package_version": env!("CARGO_PKG_VERSION"),
+                "dependencies": {
+                    "serde": "1",
+                    "sha2": "0.10"
+                }
+            }
+        });
+        let splits = serde_json::json!({
+            "schema_version": "1",
+            "holdout_fingerprint": "sha256:fictional-holdout-1234"
+        });
+
+        let report = audit_reproducibility(&manifest, Some(&splits), true).unwrap();
+        assert!(report.reproducible);
+        assert!(report.warnings.is_empty());
+        assert_eq!(report.checks.len(), 4);
+        assert!(report.checks.iter().all(|c| c.passed));
+
+        // Mismatched lockfile hash fails in strict mode
+        let bad_lock = serde_json::json!({
+            "lockfile_hash": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "platform": {
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH
+            }
+        });
+        let report_bad_lock = audit_reproducibility(&bad_lock, None, true).unwrap();
+        assert!(!report_bad_lock.reproducible);
+        assert!(!report_bad_lock.warnings.is_empty());
+        assert!(report_bad_lock
+            .warnings
+            .iter()
+            .any(|w| w.contains("lockfile_fingerprint mismatch")));
+
+        // Platform difference in warn-only mode emits warning while keeping reproducible = true
+        let diff_platform = serde_json::json!({
+            "lockfile_hash": lock_hash,
+            "platform": {
+                "os": "fictional-os",
+                "arch": "fictional-arch"
+            }
+        });
+        let report_warn = audit_reproducibility(&diff_platform, None, false).unwrap();
+        assert!(report_warn.reproducible);
+        assert_eq!(report_warn.warnings.len(), 1);
+        assert!(report_warn.warnings[0].contains("platform_metadata mismatch"));
+
+        // Same platform difference in strict mode sets reproducible = false
+        let report_strict_platform = audit_reproducibility(&diff_platform, None, true).unwrap();
+        assert!(!report_strict_platform.reproducible);
     }
 }

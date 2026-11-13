@@ -265,3 +265,27 @@ causal, privacy, transportability, or model-superiority claim is made.
 
 An approved independent reference remains a future extension rather than a
 missing prerequisite for this bounded technical milestone.
+
+## Phase 4: Production Forensics & Candidate Infrastructure (2026-11-13)
+
+Per decision 0053, Phase 4 adds production forensic workflows and unified
+candidate-comparison infrastructure:
+
+- **Summary**: forensic workflow orchestrator with multi-seed support and
+  aggregate-only manifests, unified `Candidate` generator trait with
+  in-memory-only comparison enforcement, `janus-cli audit-reproducibility`
+  command, and operational documentation for forensic and neural workflows.
+- **Implementation artifacts**:
+  - `crates/janus/src/forensic_workflow.rs` (1,070 lines)
+  - `crates/janus/src/candidate.rs` (1,236 lines)
+  - `docs/FORENSIC_WORKFLOWS.md`
+  - `docs/NEURAL_OPERATIONS.md`
+  - `janus-cli audit-reproducibility`
+- **Tests**: 139 workspace tests passing, zero clippy warnings.
+- **Known limitations**:
+  - The experimental neural bridge still writes `samples.csv` (an
+    aggregate-only violation documented for Phase 5).
+  - GPU operation and GPU reproducibility remain untested.
+  - No baseline-neural orchestration runner is implemented yet (future work).
+- **Next actions**: remains user-directed—Phase 4 completes infrastructure for
+  candidate comparison; no clinical, causal, or privacy claim follows.

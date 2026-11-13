@@ -103,6 +103,18 @@ enum Cmd {
         #[arg(long)]
         comparison: Option<PathBuf>,
     },
+    /// Verify replay prerequisites and audit manifest reproducibility
+    AuditReproducibility {
+        /// Path to run manifest JSON with fingerprints, lockfile hash, platform metadata
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Optional split manifest with patient allocation fingerprint
+        #[arg(long)]
+        splits: Option<PathBuf>,
+        /// Fail on any mismatch vs warn-only mode
+        #[arg(long, default_value_t = false)]
+        strict: bool,
+    },
     /// Run forensic evaluation comparing real and synthetic datasets
     ForensicEval {
         /// Path to real dataset (CSV or Parquet)
@@ -655,8 +667,54 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             run_forensic_eval(&real, &synthetic, seed, output.as_deref())?;
         }
+        Cmd::AuditReproducibility {
+            manifest,
+            splits,
+            strict,
+        } => {
+            let report = run_audit_reproducibility(&manifest, splits.as_deref(), strict)?;
+            let json = serde_json::to_string_pretty(&report)?;
+            println!("{json}");
+            if strict
+                && (!report.reproducible
+                    || !report.warnings.is_empty()
+                    || report.checks.iter().any(|c| !c.passed))
+            {
+                eprintln!(
+                    "reproducibility audit failed in strict mode: {}",
+                    report.warnings.join("; ")
+                );
+                std::process::exit(1);
+            }
+        }
     }
     Ok(())
+}
+
+fn load_json_or_yaml_value(path: &Path) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let raw = fs::read_to_string(path)?;
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+        return Ok(val);
+    }
+    let val: serde_json::Value = serde_yaml::from_str(&raw)?;
+    Ok(val)
+}
+
+fn run_audit_reproducibility(
+    manifest_path: &Path,
+    splits_path: Option<&Path>,
+    strict: bool,
+) -> Result<janus::coherence::ReproducibilityAuditReport, Box<dyn std::error::Error>> {
+    let manifest_val = load_json_or_yaml_value(manifest_path)?;
+    let splits_val = match splits_path {
+        Some(path) => Some(load_json_or_yaml_value(path)?),
+        None => None,
+    };
+    Ok(janus::coherence::audit_reproducibility(
+        &manifest_val,
+        splits_val.as_ref(),
+        strict,
+    )?)
 }
 
 fn schema_fingerprint(columns: &[String], nrows: usize) -> String {
@@ -742,12 +800,8 @@ fn run_neural_generate(
     fs::create_dir(&staging)?;
 
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
-        let bridge_manifest = janus::neural::run_neural_bridge(
-            &training_path,
-            &config,
-            &staging,
-            bridge_script,
-        )?;
+        let bridge_manifest =
+            janus::neural::run_neural_bridge(&training_path, &config, &staging, bridge_script)?;
         let manifest = janus::neural::NeuralGeneratorManifest {
             schema_version: "1".into(),
             generator_kind: janus::GeneratorKind::Neural,
@@ -814,9 +868,7 @@ fn run_forensic_eval(
         let real_col: Vec<f64> = real_table.data.column(col_idx).iter().copied().collect();
         let synth_col: Vec<f64> = synth_table.data.column(col_idx).iter().copied().collect();
         distributional_tests.push(janus::forensic::kolmogorov_smirnov_test(
-            col_name,
-            &real_col,
-            &synth_col,
+            col_name, &real_col, &synth_col,
         )?);
     }
 
@@ -894,15 +946,16 @@ mod tests {
         assert_eq!(report.distributional_tests.len(), 2);
         assert_eq!(report.correlation_distance.n_variables, 2);
         assert!(report.timestamp.ends_with('Z'));
-        assert!(report.dataset_fingerprint_real.starts_with("fnv1a64-schema:"));
+        assert!(report
+            .dataset_fingerprint_real
+            .starts_with("fnv1a64-schema:"));
 
         fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn forensic_eval_rejects_incompatible_schemas_and_missing_files() {
-        let dir =
-            std::env::temp_dir().join(format!("janus-forensic-err-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("janus-forensic-err-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let real_path = dir.join("real.csv");
         let synth_path = dir.join("synth.csv");

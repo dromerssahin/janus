@@ -135,7 +135,9 @@ impl NeuralGeneratorConfig {
             ));
         }
         if self.n_samples == 0 {
-            return Err(Error::Input("neural generator n_samples must be > 0".into()));
+            return Err(Error::Input(
+                "neural generator n_samples must be > 0".into(),
+            ));
         }
         if self.embedding_dim == 0 {
             return Err(Error::Input(

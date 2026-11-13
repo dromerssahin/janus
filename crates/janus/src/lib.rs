@@ -6,11 +6,25 @@ use std::{
 };
 use thiserror::Error;
 
+pub mod candidate;
 pub mod coherence;
 pub mod forensic;
+pub mod forensic_workflow;
 pub mod neural;
 pub mod review;
 
+pub use candidate::{
+    compare_candidates, token_is_missing, AggregateComparisonManifest, CandidateAggregateSummary,
+    CandidateComparisonConfig, CandidateMetricsConfig, CandidateSeedMetrics, CohortGenerator,
+    ComparisonDenominators, DagCandidate, FittedModel, ForestCandidate, Row, UtilityBrierConfig,
+    UtilityBrierSummary,
+};
+pub use forensic_workflow::{
+    orchestrate_forensic_suite, train_logistic_discriminator, train_random_forest_discriminator,
+    AggregateClassifierMetrics, DiscriminatorType, ForensicAggregateMetrics, ForensicCohort,
+    ForensicEnvironment, ForensicFingerprints, ForensicManifest, ForensicOutcome, ForensicRow,
+    SeedDiscriminatorMetrics, MINIMUM_FORENSIC_COHORT_ROWS,
+};
 pub use neural::GeneratorKind;
 
 #[derive(Debug, Error)]
