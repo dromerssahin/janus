@@ -6,6 +6,9 @@ use std::{
 };
 use thiserror::Error;
 
+pub mod coherence;
+pub mod review;
+
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("input error: {0}")]

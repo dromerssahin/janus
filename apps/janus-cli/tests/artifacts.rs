@@ -11,6 +11,124 @@ fn cli(args: &[&str]) -> bool {
 }
 
 #[test]
+fn numeric_smoothing_replays_and_reports_aggregate_counts() {
+    let root =
+        std::env::temp_dir().join(format!("janus-flat-smoothing-cli-{}", std::process::id()));
+    let data = root.join("datasets");
+    fs::create_dir_all(&data).unwrap();
+    let source = data.join("fictional.csv");
+    let config = data.join("config.yaml");
+    let mut input = String::from("record,site,value\n");
+    for i in 0..40 {
+        input.push_str(&format!("p{i},one,{}\n", i % 8 + 1));
+    }
+    fs::write(&source, input).unwrap();
+    fs::write(&config, "schema_version: '1'\nrow_key_column: record\nallocation_column: site\nallocation_values: [one]\ngenerator: regularized_binned_forest\ndevelopment_proportion: 0.5\ndevelopment_validation_proportion: 0.25\nnumeric_smoothing: [{variable: value, bandwidth: 0.25, minimum: 0.0, maximum: 10.0}]\nbootstrap_replicates: 100\nthresholds: {max_missingness_rate_difference: 1.0, max_categorical_tvd: 1.0, max_numeric_quantile_difference: 10.0}\nvariables:\n  - {column: value, kind: numeric}\n").unwrap();
+    for name in ["first", "replay"] {
+        assert!(cli(&[
+            "describe-flat",
+            source.to_str().unwrap(),
+            config.to_str().unwrap(),
+            data.join(name).to_str().unwrap()
+        ]));
+    }
+    for artifact in ["report.yaml", "manifest.yaml"] {
+        assert_eq!(
+            fs::read(data.join("first").join(artifact)).unwrap(),
+            fs::read(data.join("replay").join(artifact)).unwrap()
+        );
+    }
+    let report: serde_yaml::Value =
+        serde_yaml::from_slice(&fs::read(data.join("first/report.yaml")).unwrap()).unwrap();
+    assert!(report["numeric_smoothing"][0]["changed"].as_u64().unwrap() > 0);
+    assert!(
+        report["development_validation"][0]["numeric_smoothing"][0]["changed"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(fs::read_dir(data.join("first")).unwrap().count(), 2);
+    let interpolation_config = data.join("interpolation.yaml");
+    let yaml = fs::read_to_string(&config).unwrap().replace(
+        "numeric_smoothing: [{variable: value, bandwidth: 0.25, minimum: 0.0, maximum: 10.0}]",
+        "numeric_interpolation: [value]",
+    );
+    fs::write(&interpolation_config, yaml).unwrap();
+    for name in ["interpolated", "interpolated-replay"] {
+        assert!(cli(&[
+            "describe-flat",
+            source.to_str().unwrap(),
+            interpolation_config.to_str().unwrap(),
+            data.join(name).to_str().unwrap()
+        ]));
+    }
+    for artifact in ["report.yaml", "manifest.yaml"] {
+        assert_eq!(
+            fs::read(data.join("interpolated").join(artifact)).unwrap(),
+            fs::read(data.join("interpolated-replay").join(artifact)).unwrap()
+        );
+    }
+    let interpolated: serde_yaml::Value =
+        serde_yaml::from_slice(&fs::read(data.join("interpolated/report.yaml")).unwrap()).unwrap();
+    assert!(
+        interpolated["numeric_interpolation"][0]["changed"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(fs::read_dir(data.join("interpolated")).unwrap().count(), 2);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn learned_flat_generator_replays_with_configured_row_key() {
+    let root = std::env::temp_dir().join(format!("janus-flat-forest-cli-{}", std::process::id()));
+    let data = root.join("datasets");
+    fs::create_dir_all(&data).unwrap();
+    let source = data.join("fictional.csv");
+    let config = data.join("config.yaml");
+    let mut input = String::from("record,site,baseline,outcome\n");
+    for i in 0..40 {
+        let (baseline, outcome) = if i % 2 == 0 {
+            ("low", "a")
+        } else {
+            ("high", "b")
+        };
+        input.push_str(&format!("p{i},one,{baseline},{outcome}\n"));
+    }
+    fs::write(&source, input).unwrap();
+    fs::write(&config, "schema_version: '1'\nrow_key_column: record\nallocation_column: site\nallocation_values: [one]\ngenerator: learned_categorical_forest\ndevelopment_proportion: 0.5\nbootstrap_replicates: 100\nthresholds: {max_missingness_rate_difference: 1.0, max_categorical_tvd: 1.0, max_numeric_quantile_difference: 1.0}\nvariables:\n  - {column: baseline, kind: categorical, allowed_values: [low, high]}\n  - {column: outcome, kind: categorical, allowed_values: [a, b]}\n").unwrap();
+    for name in ["first", "replay"] {
+        assert!(cli(&[
+            "describe-flat",
+            source.to_str().unwrap(),
+            config.to_str().unwrap(),
+            data.join(name).to_str().unwrap()
+        ]));
+    }
+    for artifact in ["report.yaml", "manifest.yaml"] {
+        assert_eq!(
+            fs::read(data.join("first").join(artifact)).unwrap(),
+            fs::read(data.join("replay").join(artifact)).unwrap()
+        );
+    }
+    let report: serde_yaml::Value =
+        serde_yaml::from_slice(&fs::read(data.join("first/report.yaml")).unwrap()).unwrap();
+    assert_eq!(
+        report["learned_dependencies"].as_sequence().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        report["joint_generated_vs_holdout"]
+            .as_sequence()
+            .unwrap()
+            .len(),
+        1
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn uncertainty_workflow_replays_and_rejects_invalid_configuration() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let dir = std::env::temp_dir().join(format!("janus-uncertainty-test-{}", std::process::id()));

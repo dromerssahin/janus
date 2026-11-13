@@ -33,11 +33,37 @@ ground truth. Reports must identify which checks could not be performed. Synthet
 generation does not require a detector in the loop; adversarial optimization is
 an optional later capability and must not replace independent evaluation.
 
+For flat categorical cohorts, `evaluate_flat_external` accepts caller-supplied
+in-memory training, generated and reference rows and returns aggregate fidelity
+and utility metrics. The caller must establish source compatibility, patient
+independence and permissions; the API cannot verify those claims. See decision
+0039.
+
+Decision 0043 places a clinician-guided loop around clinical assessment. For
+clinical claims, clinicians and study researchers author a per-study clinical-
+coherence specification alongside the study protocol. Exploratory technical
+comparisons do not require clinician sign-off or a reserved reference. Candidate generators,
+including the existing statistical baselines and possible neural models, fit
+only designated development data and sample in memory under source terms.
+Clinicians review a permitted, blinded mixture of real and synthetic development
+or designated review records and record severity-rated findings; the evaluator
+combines permitted aggregate review findings with cohort checks across seeds.
+Review artifacts can expose patient information: under aggregate-only terms,
+patient-level rows, predictions and fitted models remain in memory and only
+permitted aggregate findings and provenance may be stored. The final reserved
+reference for a clinical claim is excluded from iterative review and model
+selection. Once the clinical assessment method and protocol are frozen, its
+separate reference passes intake gates before evaluation. These review and
+coherence components are proposed, not implemented.
+Preserve seed, software and environment metadata and the replay limitations
+described below; a seed alone does not guarantee cross-platform reproducibility.
+
 ## Logical components
 
 | Component | Responsibility | Boundary |
 | --- | --- | --- |
 | Study specification | Eligibility, index, variables, exposures, outcomes, observation window and analysis intent | Declarative, versioned; no hidden disease-specific defaults |
+| Clinical-coherence specification | Clinician- and researcher-authored meanings, timing, missingness, plausible relationships, constraints and uncertainty for a study | Version before model selection; distinguishes hard integrity from reviewable plausibility |
 | Data adapters | Import permitted data and map it to a canonical representation | Source-specific code and access controls remain outside core study logic |
 | Cohort construction | Apply temporal eligibility and derive study variables | Records exclusions and reasons; prevents future-information leakage |
 | Evidence registry | Track citations, extracted claims, populations, uncertainty and review | A source is not a parameter until an explicit mapping is approved |
@@ -45,6 +71,7 @@ an optional later capability and must not replace independent evaluation.
 | Constraints | Check schema integrity and configurable clinical or anatomical rules | Hard and soft constraints have explicit scope, severity and rationale |
 | Generator | Sample patients and trajectories using a specified model and random stream | Return lineage, failures and sampling diagnostics alongside records |
 | Evaluator | Run fidelity, validity, utility, privacy and forensic checks | Each metric declares prerequisites, reference data, uncertainty and limitations |
+| Clinical review | Blind review of permitted mixed real and synthetic records, including severity-rated concerns | Source permissions and blinding govern access and artifacts; separate from final reserved evaluation |
 | Provenance and storage | Capture manifests, artifacts and lineage with access controls | Do not expose protected identifiers or hashes without permission |
 | CLI | Validate specifications, execute runs and inspect reports | Thin orchestration over library interfaces |
 
@@ -167,6 +194,82 @@ Missing and absent states are recorded separately and excluded from
 probabilities. It emits the existing generator configuration plus a provenance
 manifest. This descriptive baseline has no causal, temporal, privacy, or
 clinical-validity claim; its fingerprint does not prove leakage-free use.
+
+The separate aggregate-only flat workflow optionally fits independent empirical
+column marginals within each allocation group on development rows and samples
+new combinations for holdout comparison. Its default remains whole-row
+resampling. Marginal sampling preserves individual value and missing-state
+frequencies in expectation, but does not model cross-variable dependencies or
+joint missingness and can generate implausible combinations. No synthetic rows
+are published; neither model establishes privacy or clinical validity.
+
+The flat workflow also supports explicitly configured multi-parent dependencies
+with categorical parents and categorical or numeric children, fitted on
+development rows within each allocation group. Parent
+variables must precede their children in the configuration. It compares each
+configured categorical pair's joint raw-token distribution against the holdout;
+numeric children receive per-parent-state quantile and missingness comparisons.
+An optional ordered mixed forest learns categorical parents for numeric children
+using development-derived quantile bins, then samples empirical numeric values
+within the selected parent state. It does not learn numeric parents or infer
+causal or temporal direction. See decision 0023.
+An additional binned forest can learn numeric parents as well as numeric
+children, using development-derived numeric bins for fitting and conditioning.
+It samples original empirical values and reports binned pair diagnostics. See
+decision 0025.
+The regularized binned alternative penalizes the number of fitted conditional
+states when selecting an edge; see decision 0027.
+An optional greedy binned DAG can add a penalized second earlier parent,
+with explicit failure or counted parent backoff on unsupported combinations.
+It can miss pure interactions and remains a descriptive model; see decision 0033.
+An additional opt-in binned model searches pairs jointly when a child has no
+selected single parent, allowing some pure interactions; the broader search
+raises overfitting and runtime concerns. See decision 0035.
+A reusable in-memory binned-forest API fits one caller-partitioned group and
+draws empirical rows without writing files; see decision 0030.
+Its stratified wrapper fits each caller-partitioned group, including the greedy
+and interaction DAGs, and samples explicit group counts using group-derived
+random streams. Policy-aware sampling returns per-group backoff counts and
+fails the entire call on group errors; see decisions 0031 and 0036.
+An optional study-configured bounded numeric smoothing step can produce unseen
+continuous values without changing missing states or fitted parent bins. It
+does not infer appropriate clinical ranges or establish privacy; see decision
+0028.
+An optional empirical interpolation method for binned forests uses neighboring
+training values in the selected parent and child states; policy-aware in-memory
+sampling also returns both interpolation and sparse-backoff counts. Unsupported
+full parent states remain unchanged. See decisions 0029 and 0038.
+The flat workflow can additionally split its development patients into inner
+training and validation partitions for candidate comparison. This does not seal
+the ordinary outer-holdout report sections. See decision 0024.
+Predeclared categorical joint families can be compared on inner validation
+patients using total variation across raw-token combinations; these metrics
+can compare models on the same variables independently of learned edges.
+See decision 0034.
+Optional study-declared binary utility tasks compare smoothed joint categorical
+predictor states trained on synthetic and real inner-training rows against the same
+inner validation patients, reporting aggregate Brier scores and counts. Timing
+is declared by the study and cannot be verified from flat rows; unequal training
+sizes, sparse joint states and repeated development splits limit interpretation.
+See decisions 0032 and 0037.
+Optional inner-validation exact-match counts make complete modeled-row copying
+visible without emitting rows; they are not a privacy assessment. See decision
+0026.
+These include denominators and do not imply causal direction. It does
+not estimate dependencies beyond the selected pairs or uncertainty for their
+generated-versus-holdout distances. Multi-parent categorical families receive an additional
+joint-distance report. If generated parent values have no joint development
+support, the default is to fail without output. The opt-in backoff policy drops
+parents in reverse dependency-list order until support exists and records how
+often each level was used; this makes an explicit extrapolation assumption.
+
+An ordered categorical forest may instead select each categorical variable's
+strongest earlier categorical parent by empirical mutual information on the
+development partition, separately per group. The specified order is not a
+causal or temporal guarantee, and small or high-cardinality samples can overfit.
+Numeric variables remain independent. The model records learned edges and
+compares their joint distributions against the designated holdout; those results
+do not establish privacy, clinical plausibility or external validity.
 
 Fit version 2 estimates selected conditional categorical tables. Version 3
 fits one outcome's value and index-relative timing bin from included episodes

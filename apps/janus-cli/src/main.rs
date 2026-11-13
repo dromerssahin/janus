@@ -88,6 +88,13 @@ enum Cmd {
         study: PathBuf,
         fixture: PathBuf,
     },
+    ValidateContract {
+        contract: PathBuf,
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        #[arg(long)]
+        comparison: Option<PathBuf>,
+    },
     Run {
         study: PathBuf,
         fixture: PathBuf,
@@ -547,6 +554,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let study: Study = load(&study)?;
             validate(&study, &load_fixture(&fixture, &study)?)?;
             println!("valid")
+        }
+        Cmd::ValidateContract {
+            contract,
+            manifest,
+            comparison,
+        } => {
+            let contract: janus::coherence::CoherenceContract = load(&contract)?;
+            contract.validate()?;
+            if let Some(path) = manifest {
+                let manifest: janus::coherence::ProtocolManifest = load(&path)?;
+                manifest.validate()?;
+                if manifest.contract_id != contract.contract_id {
+                    return Err("protocol manifest contract_id does not match contract".into());
+                }
+            }
+            if let Some(path) = comparison {
+                let comparison: janus::coherence::CandidateComparisonManifest = load(&path)?;
+                comparison.validate()?;
+                if comparison.contract_id != contract.contract_id {
+                    return Err("candidate comparison contract_id does not match contract".into());
+                }
+            }
+            println!("valid: coherence contract and supplied protocol manifests");
         }
         Cmd::Run {
             study,

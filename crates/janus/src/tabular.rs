@@ -27,10 +27,39 @@ pub struct FlatCohortConfig {
     pub schema_version: String,
     pub allocation_column: String,
     pub allocation_values: Vec<String>,
+    #[serde(
+        default = "default_flat_row_key",
+        skip_serializing_if = "is_default_flat_row_key"
+    )]
+    pub row_key_column: String,
+    #[serde(default)]
+    pub generator: FlatGenerator,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<FlatDependency>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub numeric_associations: Vec<FlatDependency>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joint_families: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub utility_tasks: Vec<FlatUtilityTask>,
+    #[serde(default, skip_serializing_if = "flat_is_false")]
+    pub exact_match_diagnostics: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub numeric_smoothing: Vec<FlatNumericSmoothing>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub numeric_interpolation: Vec<String>,
+    #[serde(default)]
+    pub sparse_policy: FlatSparsePolicy,
     #[serde(default = "default_flat_seed")]
     pub split_seed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generator_seed: Option<u64>,
     #[serde(default = "default_flat_proportion")]
     pub development_proportion: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub development_validation_proportion: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub development_validation_seed: Option<u64>,
     #[serde(default)]
     pub expected_source_columns: Vec<String>,
     pub thresholds: FlatThresholds,
@@ -39,6 +68,75 @@ pub struct FlatCohortConfig {
     #[serde(default = "flat_bootstrap_confidence")]
     pub bootstrap_confidence_level: f64,
     pub variables: Vec<FlatVariable>,
+}
+
+fn default_flat_row_key() -> String {
+    "no".into()
+}
+
+fn flat_is_false(value: &bool) -> bool {
+    !value
+}
+
+fn is_default_flat_row_key(value: &str) -> bool {
+    value == "no"
+}
+
+/// The marginal model independently resamples each fitted development column.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FlatGenerator {
+    #[default]
+    RowBootstrap,
+    IndependentMarginals,
+    #[serde(alias = "conditional_empirical")]
+    ConditionalCategorical,
+    LearnedCategoricalForest,
+    LearnedMixedForest,
+    LearnedBinnedForest,
+    RegularizedBinnedForest,
+    LearnedBinnedDag,
+    InteractionBinnedDag,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FlatSparsePolicy {
+    #[default]
+    Fail,
+    DropLastParent,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlatDependency {
+    pub parent: String,
+    pub child: String,
+}
+
+/// A descriptive binary prediction task with declared available predictors.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlatUtilityTask {
+    pub name: String,
+    pub predictor: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_predictors: Vec<String>,
+    pub target: String,
+    pub positive_values: Vec<String>,
+    pub negative_values: Vec<String>,
+    pub alpha: f64,
+    pub predictor_available_before_target: bool,
+}
+
+/// Explicit uniform numeric perturbation in the variable's original units.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlatNumericSmoothing {
+    pub variable: String,
+    pub bandwidth: f64,
+    pub minimum: f64,
+    pub maximum: f64,
 }
 
 fn flat_bootstrap_replicates() -> usize {
@@ -76,8 +174,413 @@ pub struct FlatVariable {
     pub allowed_values: Vec<String>,
 }
 
+/// A trained, single-group binned generator that borrows its training rows.
+///
+/// This model and its samples can contain sensitive information. The caller is
+/// responsible for permitted data use and storage; this API performs no I/O.
+pub struct FlatFittedBinnedForest<'a> {
+    training: &'a [Vec<String>],
+    variables: &'a [FlatVariable],
+    group: String,
+    fit: FlatBinnedFit,
+}
+
+/// In-memory rows and aggregate sparse-parent backoff counts.
+pub struct FlatBinnedSample {
+    pub rows: Vec<Vec<String>>,
+    pub sparse_backoffs: Vec<FlatBackoffReport>,
+}
+
+/// In-memory synthetic rows with interpolation and sparse-backoff counts.
+pub struct FlatPolicyInterpolatedSample {
+    pub rows: Vec<Vec<String>>,
+    pub interpolation: Vec<FlatSmoothingReport>,
+    pub sparse_backoffs: Vec<FlatBackoffReport>,
+}
+
+/// In-memory synthetic rows and aggregate interpolation counts.
+pub struct FlatInterpolatedSample {
+    pub rows: Vec<Vec<String>>,
+    pub interpolation: Vec<FlatSmoothingReport>,
+}
+
+impl<'a> FlatFittedBinnedForest<'a> {
+    /// Fit from modeled columns in one group. The caller must exclude patient
+    /// keys and other identifiers. Use `regularized` for penalized selection.
+    pub fn fit(
+        training: &'a [Vec<String>],
+        variables: &'a [FlatVariable],
+        group: &str,
+        regularized: bool,
+    ) -> Result<Self, Box<dyn Error>> {
+        if training.is_empty() || variables.is_empty() || group.is_empty() || group.trim() != group
+        {
+            return Err("fitting requires a nonempty training group and variables".into());
+        }
+        let mut names = HashSet::new();
+        for variable in variables {
+            if variable.column.trim().is_empty()
+                || variable.column.trim() != variable.column
+                || !names.insert(&variable.column)
+                || !["categorical", "numeric"].contains(&variable.kind.as_str())
+                || !["missing", "categorical_tokens", "structural_tokens"]
+                    .contains(&variable.missing_policy.as_str())
+                || (variable.missing_policy == "missing"
+                    && !variable.structural_absence_values.is_empty())
+                || (variable.missing_policy != "missing"
+                    && variable.structural_absence_values.is_empty())
+                || (variable.kind == "categorical" && variable.allowed_values.is_empty())
+                || (variable.kind == "numeric" && !variable.allowed_values.is_empty())
+            {
+                return Err("invalid fitted forest variable declaration".into());
+            }
+        }
+        for row in training {
+            if row.len() != variables.len() {
+                return Err("training row width does not match variables".into());
+            }
+            for (value, variable) in row.iter().zip(variables) {
+                if value.trim() != value {
+                    return Err("training values must be trimmed".into());
+                }
+                if flat_is_missing(value, variable)
+                    || variable.structural_absence_values.contains(value)
+                {
+                    continue;
+                }
+                if variable.kind == "categorical" {
+                    if !variable.allowed_values.contains(value) {
+                        return Err(format!("undeclared category for {}", variable.column).into());
+                    }
+                } else if !value.parse::<f64>().is_ok_and(f64::is_finite) {
+                    return Err(
+                        format!("invalid finite numeric value for {}", variable.column).into(),
+                    );
+                }
+            }
+        }
+        let rows: Vec<_> = training.iter().collect();
+        let fit = fit_flat_binned_forest(&rows, variables, group, regularized);
+        Ok(Self {
+            training,
+            variables,
+            group: group.into(),
+            fit,
+        })
+    }
+
+    /// Fit a greedy, penalized binned model with up to two parents per variable.
+    /// Callers must enforce data permissions and remove identifiers.
+    pub fn fit_dag(
+        training: &'a [Vec<String>],
+        variables: &'a [FlatVariable],
+        group: &str,
+    ) -> Result<Self, Box<dyn Error>> {
+        let mut model = Self::fit(training, variables, group, true)?;
+        let rows: Vec<_> = training.iter().collect();
+        model.fit =
+            fit_flat_binned_selected(&rows, variables, group, FlatGenerator::LearnedBinnedDag);
+        Ok(model)
+    }
+
+    /// Fit a binned DAG that also searches parent pairs for interaction-only patterns.
+    pub fn fit_interaction_dag(
+        training: &'a [Vec<String>],
+        variables: &'a [FlatVariable],
+        group: &str,
+    ) -> Result<Self, Box<dyn Error>> {
+        let mut model = Self::fit(training, variables, group, true)?;
+        let rows: Vec<_> = training.iter().collect();
+        model.fit =
+            fit_flat_binned_selected(&rows, variables, group, FlatGenerator::InteractionBinnedDag);
+        Ok(model)
+    }
+
+    /// Return the ordered variable declarations used by this model.
+    pub fn variables(&self) -> &[FlatVariable] {
+        self.variables
+    }
+
+    /// Inspect the learned descriptive edges. These may themselves be sensitive.
+    pub fn learned_dependencies(&self) -> &[FlatLearnedDependency] {
+        &self.fit.edges
+    }
+
+    /// Draw in memory, failing when a sampled parent combination lacks support.
+    pub fn sample(&self, seed: u64, count: usize) -> Result<Vec<Vec<String>>, Box<dyn Error>> {
+        Ok(self
+            .sample_with_policy(seed, count, FlatSparsePolicy::Fail)?
+            .rows)
+    }
+
+    /// Draw in memory using an explicit sparse policy and return backoff counts.
+    pub fn sample_with_policy(
+        &self,
+        seed: u64,
+        count: usize,
+        policy: FlatSparsePolicy,
+    ) -> Result<FlatBinnedSample, Box<dyn Error>> {
+        if count > 1_000_000 {
+            return Err("sample count exceeds one million rows".into());
+        }
+        let mut state = seed ^ flat_hash(seed, &self.group);
+        let training: Vec<_> = self.training.iter().collect();
+        let mut counts = vec![BTreeMap::new(); self.variables.len()];
+        let rows = (0..count)
+            .map(|_| {
+                sample_flat_binned_checked(&training, &self.fit, &mut state, policy, &mut counts)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let sparse_backoffs = counts
+            .into_iter()
+            .enumerate()
+            .filter(|(_, count)| !count.is_empty())
+            .map(|(i, dropped_parent_counts)| FlatBackoffReport {
+                allocation: self.group.clone(),
+                child: self.variables[i].column.clone(),
+                dropped_parent_counts,
+            })
+            .collect();
+        Ok(FlatBinnedSample {
+            rows,
+            sparse_backoffs,
+        })
+    }
+
+    /// Draw in memory and interpolate explicitly selected continuous columns.
+    pub fn sample_interpolated(
+        &self,
+        seed: u64,
+        count: usize,
+        columns: &[String],
+    ) -> Result<FlatInterpolatedSample, Box<dyn Error>> {
+        let sample =
+            self.sample_interpolated_with_policy(seed, count, columns, FlatSparsePolicy::Fail)?;
+        Ok(FlatInterpolatedSample {
+            rows: sample.rows,
+            interpolation: sample.interpolation,
+        })
+    }
+
+    /// Draw and interpolate with an explicit sparse-parent policy and counts.
+    pub fn sample_interpolated_with_policy(
+        &self,
+        seed: u64,
+        count: usize,
+        columns: &[String],
+        policy: FlatSparsePolicy,
+    ) -> Result<FlatPolicyInterpolatedSample, Box<dyn Error>> {
+        let mut seen = HashSet::new();
+        for column in columns {
+            let variable = self
+                .variables
+                .iter()
+                .find(|v| v.column == *column)
+                .ok_or("unknown numeric interpolation variable")?;
+            if variable.kind != "numeric" || !seen.insert(column) {
+                return Err("numeric interpolation requires unique numeric variables".into());
+            }
+        }
+        let mut sample = self.sample_with_policy(seed, count, policy)?;
+        let training: Vec<_> = self.training.iter().collect();
+        let interpolation = apply_flat_numeric_interpolation(
+            &mut sample.rows,
+            &training,
+            self.variables,
+            columns,
+            &self.fit,
+            &self.group,
+            seed,
+        );
+        Ok(FlatPolicyInterpolatedSample {
+            rows: sample.rows,
+            interpolation,
+            sparse_backoffs: sample.sparse_backoffs,
+        })
+    }
+}
+
+/// In-memory binned generators for caller-partitioned groups.
+pub struct FlatFittedStratifiedForest<'a> {
+    groups: BTreeMap<String, FlatFittedBinnedForest<'a>>,
+}
+
+/// Modeled rows keyed by group; callers must exclude patient identifiers.
+pub type FlatStratifiedRows = BTreeMap<String, Vec<Vec<String>>>;
+
+impl<'a> FlatFittedStratifiedForest<'a> {
+    /// Fit each nonempty training group with the same ordered variables.
+    pub fn fit(
+        training: &'a FlatStratifiedRows,
+        variables: &'a [FlatVariable],
+        regularized: bool,
+    ) -> Result<Self, Box<dyn Error>> {
+        if training.is_empty() {
+            return Err("stratified fitting requires at least one group".into());
+        }
+        let mut groups = BTreeMap::new();
+        for (group, rows) in training {
+            let model = FlatFittedBinnedForest::fit(rows, variables, group, regularized)
+                .map_err(|error| format!("invalid training group {group}: {error}"))?;
+            groups.insert(group.clone(), model);
+        }
+        Ok(Self { groups })
+    }
+
+    /// Fit the greedy two-parent model separately in every group.
+    pub fn fit_dag(
+        training: &'a FlatStratifiedRows,
+        variables: &'a [FlatVariable],
+    ) -> Result<Self, Box<dyn Error>> {
+        Self::fit_groups(training, variables, FlatFittedBinnedForest::fit_dag)
+    }
+
+    /// Fit the interaction-search model separately in every group.
+    pub fn fit_interaction_dag(
+        training: &'a FlatStratifiedRows,
+        variables: &'a [FlatVariable],
+    ) -> Result<Self, Box<dyn Error>> {
+        Self::fit_groups(
+            training,
+            variables,
+            FlatFittedBinnedForest::fit_interaction_dag,
+        )
+    }
+
+    fn fit_groups<F>(
+        training: &'a FlatStratifiedRows,
+        variables: &'a [FlatVariable],
+        fit: F,
+    ) -> Result<Self, Box<dyn Error>>
+    where
+        F: Fn(
+            &'a [Vec<String>],
+            &'a [FlatVariable],
+            &str,
+        ) -> Result<FlatFittedBinnedForest<'a>, Box<dyn Error>>,
+    {
+        if training.is_empty() {
+            return Err("stratified fitting requires at least one group".into());
+        }
+        let mut groups = BTreeMap::new();
+        for (group, rows) in training {
+            let model = fit(rows, variables, group)
+                .map_err(|error| format!("invalid training group {group}: {error}"))?;
+            groups.insert(group.clone(), model);
+        }
+        Ok(Self { groups })
+    }
+
+    /// Access one fitted group and its learned edges.
+    pub fn group(&self, name: &str) -> Option<&FlatFittedBinnedForest<'a>> {
+        self.groups.get(name)
+    }
+
+    fn validate_allocation(
+        &self,
+        allocation: &BTreeMap<String, usize>,
+    ) -> Result<(), Box<dyn Error>> {
+        if allocation.len() != self.groups.len()
+            || allocation
+                .keys()
+                .any(|group| !self.groups.contains_key(group))
+        {
+            return Err("allocation must specify each fitted group exactly once".into());
+        }
+        let total = allocation
+            .values()
+            .try_fold(0_usize, |sum, count| sum.checked_add(*count))
+            .ok_or("sample count overflow")?;
+        if total > 1_000_000 {
+            return Err("total sample count exceeds one million rows".into());
+        }
+        Ok(())
+    }
+
+    /// Draw each group's requested number of rows without writing files.
+    pub fn sample(
+        &self,
+        seed: u64,
+        allocation: &BTreeMap<String, usize>,
+    ) -> Result<FlatStratifiedRows, Box<dyn Error>> {
+        self.validate_allocation(allocation)?;
+        self.groups
+            .iter()
+            .map(|(group, model)| Ok((group.clone(), model.sample(seed, allocation[group])?)))
+            .collect()
+    }
+
+    /// Draw each group with a sparse-state policy and per-group backoff counts.
+    /// No partial sample is returned if any group fails.
+    pub fn sample_with_policy(
+        &self,
+        seed: u64,
+        allocation: &BTreeMap<String, usize>,
+        policy: FlatSparsePolicy,
+    ) -> Result<BTreeMap<String, FlatBinnedSample>, Box<dyn Error>> {
+        self.validate_allocation(allocation)?;
+        self.groups
+            .iter()
+            .map(|(group, model)| {
+                let sample = model
+                    .sample_with_policy(seed, allocation[group], policy)
+                    .map_err(|error| format!("sampling group {group} failed: {error}"))?;
+                Ok((group.clone(), sample))
+            })
+            .collect()
+    }
+
+    /// Draw and interpolate each group with per-group sparse-backoff counts.
+    /// A failure returns no partial cohort.
+    pub fn sample_interpolated_with_policy(
+        &self,
+        seed: u64,
+        allocation: &BTreeMap<String, usize>,
+        columns: &[String],
+        policy: FlatSparsePolicy,
+    ) -> Result<BTreeMap<String, FlatPolicyInterpolatedSample>, Box<dyn Error>> {
+        self.validate_allocation(allocation)?;
+        self.groups
+            .iter()
+            .map(|(group, model)| {
+                let sample = model
+                    .sample_interpolated_with_policy(seed, allocation[group], columns, policy)
+                    .map_err(|error| format!("sampling group {group} failed: {error}"))?;
+                Ok((group.clone(), sample))
+            })
+            .collect()
+    }
+
+    /// Draw each group and interpolate the same declared continuous columns.
+    pub fn sample_interpolated(
+        &self,
+        seed: u64,
+        allocation: &BTreeMap<String, usize>,
+        columns: &[String],
+    ) -> Result<BTreeMap<String, FlatInterpolatedSample>, Box<dyn Error>> {
+        self.validate_allocation(allocation)?;
+        self.groups
+            .iter()
+            .map(|(group, model)| {
+                Ok((
+                    group.clone(),
+                    model.sample_interpolated(seed, allocation[group], columns)?,
+                ))
+            })
+            .collect()
+    }
+}
+
 fn default_flat_missing_policy() -> String {
     "missing".into()
+}
+
+fn flat_is_missing(value: &str, variable: &FlatVariable) -> bool {
+    (value.is_empty() || value == "NA")
+        && !variable
+            .structural_absence_values
+            .iter()
+            .any(|token| token == value)
 }
 
 #[derive(Debug, Serialize)]
@@ -106,11 +609,357 @@ pub struct FlatCohortReport {
     pub split: FlatSplitReport,
     pub groups: Vec<FlatGroupReport>,
     pub partitions: Vec<FlatPartitionReport>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub development_validation: Vec<FlatDevelopmentValidation>,
     pub generated: Vec<FlatGroupReport>,
     pub generated_vs_holdout: Vec<FlatGeneratedMetric>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub joint_generated_vs_holdout: Vec<FlatJointMetric>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub conditional_numeric_generated_vs_holdout: Vec<FlatConditionalNumericMetric>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub family_generated_vs_holdout: Vec<FlatFamilyMetric>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sparse_backoffs: Vec<FlatBackoffReport>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub learned_dependencies: Vec<FlatLearnedDependency>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub binned_models: Vec<FlatBinnedModel>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub numeric_smoothing: Vec<FlatSmoothingReport>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub numeric_interpolation: Vec<FlatSmoothingReport>,
     pub fidelity: Vec<FlatFidelityGroup>,
     pub benchmark: FlatBenchmarkResult,
     pub limitations: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FlatDevelopmentValidation {
+    pub group: String,
+    pub split_seed: u64,
+    pub generator_seed: u64,
+    pub training_patients: usize,
+    pub validation_patients: usize,
+    pub generated: FlatGroupReport,
+    pub validation: FlatGroupReport,
+    pub categorical_pairs: Vec<FlatJointMetric>,
+    pub numeric_pairs: Vec<FlatConditionalNumericMetric>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub numeric_associations: Vec<FlatNumericAssociation>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub joint_families: Vec<FlatJointFamilyMetric>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub utility: Vec<FlatUtilityReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exact_matches: Option<FlatExactMatches>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub numeric_smoothing: Vec<FlatSmoothingReport>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub numeric_interpolation: Vec<FlatSmoothingReport>,
+    pub learned_dependencies: Vec<FlatLearnedDependency>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binned_model: Option<FlatBinnedModel>,
+    pub sparse_backoffs: Vec<FlatBackoffReport>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FlatSmoothingReport {
+    pub allocation: String,
+    pub variable: String,
+    pub observed_candidates: usize,
+    pub changed: usize,
+    pub unchanged: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FlatExactMatches {
+    pub training_patients: usize,
+    pub validation_patients: usize,
+    pub generated_patients: usize,
+    pub generated_matching_training: usize,
+    pub generated_matching_validation: usize,
+    pub validation_matching_training: usize,
+    pub duplicate_generated_rows: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FlatNumericAssociation {
+    pub first: String,
+    pub second: String,
+    pub generated_complete_pairs: usize,
+    pub validation_complete_pairs: usize,
+    pub generated_spearman: Option<f64>,
+    pub validation_spearman: Option<f64>,
+    pub absolute_difference: Option<f64>,
+}
+
+/// Aggregate Brier scores for the same held-out patients.
+#[derive(Debug, Serialize)]
+pub struct FlatUtilityReport {
+    pub task: String,
+    pub real_training: FlatUtilityScore,
+    pub synthetic_training: FlatUtilityScore,
+    pub validation_unlabeled: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FlatUtilityScore {
+    pub training_labeled: usize,
+    pub training_unlabeled: usize,
+    pub validation_labeled: usize,
+    pub unseen_predictor: usize,
+    pub brier_score: Option<f64>,
+}
+
+/// Aggregate-only comparison against caller-supplied external patients.
+/// The caller must establish provenance, patient independence and permissions.
+#[derive(Debug, Serialize)]
+pub struct FlatExternalEvaluation {
+    pub generated_patients: usize,
+    pub reference_patients: usize,
+    pub marginal_tvd: Vec<Option<f64>>,
+    pub joint_tvd: Option<f64>,
+    pub utility: FlatUtilityReport,
+}
+
+/// Compare in-memory synthetic and external rows using a declared binary task.
+/// Rows must use the supplied categorical schema in exactly the same order.
+pub fn evaluate_flat_external(
+    training: &[Vec<String>],
+    generated: &[Vec<String>],
+    reference: &[Vec<String>],
+    variables: &[FlatVariable],
+    task: &FlatUtilityTask,
+) -> Result<FlatExternalEvaluation, Box<dyn Error>> {
+    if training.is_empty() || generated.is_empty() || reference.is_empty() || variables.is_empty() {
+        return Err("external evaluation requires nonempty cohorts and variables".into());
+    }
+    let mut names = HashSet::new();
+    for v in variables {
+        if v.kind != "categorical"
+            || v.column.trim().is_empty()
+            || v.column.trim() != v.column
+            || v.allowed_values.is_empty()
+            || !["missing", "categorical_tokens", "structural_tokens"]
+                .contains(&v.missing_policy.as_str())
+            || (v.missing_policy == "missing" && !v.structural_absence_values.is_empty())
+            || (v.missing_policy != "missing" && v.structural_absence_values.is_empty())
+            || !names.insert(&v.column)
+        {
+            return Err("external evaluation requires distinct categorical variables".into());
+        }
+    }
+    for row in training.iter().chain(generated).chain(reference) {
+        if row.len() != variables.len() {
+            return Err("external row width does not match variables".into());
+        }
+        for (value, v) in row.iter().zip(variables) {
+            if value.trim() != value
+                || (!flat_is_missing(value, v)
+                    && !v.structural_absence_values.contains(value)
+                    && !v.allowed_values.contains(value))
+            {
+                return Err(format!("invalid external value for {}", v.column).into());
+            }
+        }
+    }
+    let target = variables
+        .iter()
+        .position(|v| v.column == task.target)
+        .ok_or("target not found")?;
+    let predictors: Vec<usize> = std::iter::once(&task.predictor)
+        .chain(task.additional_predictors.iter())
+        .map(|name| {
+            variables
+                .iter()
+                .position(|v| &v.column == name)
+                .ok_or("predictor not found")
+        })
+        .collect::<Result<_, _>>()?;
+    let mut indices = HashSet::new();
+    if !task.predictor_available_before_target
+        || !task.alpha.is_finite()
+        || task.alpha <= 0.0
+        || task.alpha > f64::MAX / 4.0
+        || predictors
+            .iter()
+            .any(|i| *i == target || !indices.insert(*i))
+    {
+        return Err("invalid external utility task".into());
+    }
+    let mut labels = HashSet::new();
+    if task.positive_values.is_empty()
+        || task.negative_values.is_empty()
+        || task
+            .positive_values
+            .iter()
+            .chain(&task.negative_values)
+            .any(|label| {
+                !labels.insert(label)
+                    || flat_is_missing(label, &variables[target])
+                    || variables[target].structural_absence_values.contains(label)
+                    || !variables[target].allowed_values.contains(label)
+            })
+    {
+        return Err("invalid external utility labels".into());
+    }
+    let training_refs: Vec<_> = training.iter().collect();
+    let generated_refs: Vec<_> = generated.iter().collect();
+    let real_training = flat_utility_score(&training_refs, reference, task, &predictors, target);
+    let synthetic_training =
+        flat_utility_score(&generated_refs, reference, task, &predictors, target);
+    let marginal_tvd = (0..variables.len())
+        .map(|i| flat_family_tvd(generated, reference, &[i]))
+        .collect();
+    let columns: Vec<_> = (0..variables.len()).collect();
+    Ok(FlatExternalEvaluation {
+        generated_patients: generated.len(),
+        reference_patients: reference.len(),
+        marginal_tvd,
+        joint_tvd: flat_family_tvd(generated, reference, &columns),
+        utility: FlatUtilityReport {
+            task: task.name.clone(),
+            validation_unlabeled: reference.len() - real_training.validation_labeled,
+            real_training,
+            synthetic_training,
+        },
+    })
+}
+
+#[cfg(test)]
+mod external_evaluation_tests {
+    use super::*;
+
+    #[test]
+    fn validates_external_rows_and_missing_labels_and_scores_reference() {
+        let variables: Vec<FlatVariable> = serde_yaml::from_str("- {column: x, kind: categorical, allowed_values: [a, b]}\n- {column: y, kind: categorical, allowed_values: ['yes', 'no', 'NA']}\n").unwrap();
+        let mut task: FlatUtilityTask = serde_yaml::from_str("name: task\npredictor: x\ntarget: y\npositive_values: ['yes']\nnegative_values: ['no']\nalpha: 1.0\npredictor_available_before_target: true\n").unwrap();
+        let training = vec![
+            vec!["a".into(), "yes".into()],
+            vec!["a".into(), "no".into()],
+        ];
+        let generated = vec![vec!["a".into(), "yes".into()]];
+        let reference = vec![
+            vec!["b".into(), "yes".into()],
+            vec!["a".into(), "NA".into()],
+        ];
+        let report =
+            evaluate_flat_external(&training, &generated, &reference, &variables, &task).unwrap();
+        assert_eq!(report.utility.real_training.validation_labeled, 1);
+        assert_eq!(report.utility.validation_unlabeled, 1);
+        assert_eq!(report.utility.real_training.unseen_predictor, 1);
+        assert_eq!(report.utility.real_training.brier_score, Some(0.25));
+        assert_eq!(report.joint_tvd, Some(1.0));
+        task.positive_values.push("NA".into());
+        assert!(
+            evaluate_flat_external(&training, &generated, &reference, &variables, &task).is_err()
+        );
+        task.positive_values.pop();
+        assert!(evaluate_flat_external(
+            &training,
+            &generated,
+            &[vec!["a".into()]],
+            &variables,
+            &task
+        )
+        .is_err());
+        let mut structural = variables.clone();
+        structural[1].missing_policy = "structural_tokens".into();
+        structural[1].structural_absence_values = vec!["absent".into()];
+        structural[1].allowed_values.push("absent".into());
+        task.negative_values.push("absent".into());
+        assert!(
+            evaluate_flat_external(&training, &generated, &reference, &structural, &task).is_err()
+        );
+        task.negative_values.pop();
+        let unlabeled = vec![vec!["a".into(), "absent".into()]];
+        let report =
+            evaluate_flat_external(&unlabeled, &generated, &reference, &structural, &task).unwrap();
+        assert_eq!(report.utility.real_training.training_unlabeled, 1);
+        assert_eq!(report.utility.real_training.brier_score, None);
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct FlatBinnedModel {
+    pub allocation: String,
+    pub numeric_bins: Vec<FlatNumericBins>,
+    pub selected_pairs: Vec<FlatJointMetric>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FlatNumericBins {
+    pub variable: String,
+    pub upper_bounds: Vec<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FlatLearnedDependency {
+    pub allocation: String,
+    pub parent: String,
+    pub child: String,
+    pub mutual_information_nats: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conditioned_on: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub joint_selection_gain_nats: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub penalized_gain_nats: Option<f64>,
+    pub development_patients: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FlatConditionalNumericMetric {
+    pub allocation: String,
+    pub parent: String,
+    pub parent_value: String,
+    pub child: String,
+    pub generated_patients: usize,
+    pub holdout_patients: usize,
+    pub generated_observed: usize,
+    pub holdout_observed: usize,
+    pub generated_missing: usize,
+    pub holdout_missing: usize,
+    pub generated_structurally_absent: usize,
+    pub holdout_structurally_absent: usize,
+    pub absolute_quantile_differences: BTreeMap<String, Option<f64>>,
+}
+
+/// Aggregate joint distance over a predeclared set of categorical variables.
+#[derive(Debug, Serialize)]
+pub struct FlatJointFamilyMetric {
+    pub variables: Vec<String>,
+    pub generated_patients: usize,
+    pub validation_patients: usize,
+    pub total_variation_distance: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FlatFamilyMetric {
+    pub allocation: String,
+    pub parents: Vec<String>,
+    pub child: String,
+    pub generated_patients: usize,
+    pub holdout_patients: usize,
+    pub total_variation_distance: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FlatBackoffReport {
+    pub allocation: String,
+    pub child: String,
+    pub dropped_parent_counts: BTreeMap<usize, usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FlatJointMetric {
+    pub allocation: String,
+    pub parent: String,
+    pub child: String,
+    pub generated_patients: usize,
+    pub holdout_patients: usize,
+    pub total_variation_distance: Option<f64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -152,6 +1001,8 @@ pub struct FlatFidelityMetric {
 #[derive(Debug, Serialize)]
 pub struct FlatBenchmarkResult {
     pub method: String,
+    pub generator_seed: u64,
+    pub sparse_policy: FlatSparsePolicy,
     pub uncertainty: String,
     pub passed: usize,
     pub failed: usize,
@@ -201,9 +1052,18 @@ pub fn describe_flat_csv(
 ) -> Result<FlatCohortReport, Box<dyn Error>> {
     use std::collections::BTreeSet;
     if config.schema_version != "1"
-        || config.allocation_values.len() != 2
+        || config.allocation_values.is_empty()
+        || config.allocation_column.trim().is_empty()
+        || config.row_key_column.trim().is_empty()
+        || config.row_key_column == config.allocation_column
         || !config.development_proportion.is_finite()
         || !(0.0..1.0).contains(&config.development_proportion)
+        || config
+            .development_validation_proportion
+            .is_some_and(|p| !p.is_finite() || p <= 0.0 || p >= 1.0)
+        || (config.development_validation_seed.is_some()
+            && config.development_validation_proportion.is_none())
+        || (config.exact_match_diagnostics && config.development_validation_proportion.is_none())
         || !config
             .thresholds
             .max_missingness_rate_difference
@@ -220,11 +1080,20 @@ pub fn describe_flat_csv(
         || !config.bootstrap_confidence_level.is_finite()
         || !(0.5..1.0).contains(&config.bootstrap_confidence_level)
     {
-        return Err("flat cohort schema v1 requires exactly two allocation groups".into());
+        return Err("invalid flat cohort configuration".into());
     }
     let values: BTreeSet<_> = config.allocation_values.iter().collect();
-    if values.len() != 2 || config.variables.is_empty() {
-        return Err("allocation groups must be distinct and variables nonempty".into());
+    if values.len() != config.allocation_values.len()
+        || config
+            .allocation_values
+            .iter()
+            .any(|v| v.is_empty() || v.trim() != v)
+        || config.variables.is_empty()
+    {
+        return Err(
+            "allocation groups must be nonempty, distinct, and trimmed; variables must be nonempty"
+                .into(),
+        );
     }
     let mut reader = csv::Reader::from_path(path)?;
     let headers = reader.headers()?.clone();
@@ -256,11 +1125,11 @@ pub fn describe_flat_csv(
         .map(|v| {
             if !["categorical", "numeric"].contains(&v.kind.as_str())
                 || v.column == config.allocation_column
-                || !["missing", "categorical_tokens"].contains(&v.missing_policy.as_str())
+                || v.column == config.row_key_column
+                || !["missing", "categorical_tokens", "structural_tokens"]
+                    .contains(&v.missing_policy.as_str())
                 || (v.missing_policy == "missing" && !v.structural_absence_values.is_empty())
-                || (v.missing_policy == "categorical_tokens"
-                    && v.structural_absence_values.is_empty())
-                || (v.missing_policy == "categorical_tokens" && v.kind != "categorical")
+                || (v.missing_policy != "missing" && v.structural_absence_values.is_empty())
                 || (v.kind == "categorical" && v.allowed_values.is_empty())
                 || (v.kind == "numeric" && !v.allowed_values.is_empty())
             {
@@ -272,10 +1141,200 @@ pub fn describe_flat_csv(
                 .ok_or_else(|| format!("missing column: {}", v.column).into())
         })
         .collect::<Result<_, Box<dyn Error>>>()?;
+    if config
+        .variables
+        .iter()
+        .map(|v| &v.column)
+        .collect::<HashSet<_>>()
+        .len()
+        != config.variables.len()
+    {
+        return Err("flat variables must be unique".into());
+    }
+    let mut smoothing_variables = HashSet::new();
+    for smoothing in &config.numeric_smoothing {
+        let variable = config
+            .variables
+            .iter()
+            .find(|v| v.column == smoothing.variable)
+            .ok_or("unknown numeric smoothing variable")?;
+        if variable.kind != "numeric"
+            || !smoothing_variables.insert(&smoothing.variable)
+            || !smoothing.bandwidth.is_finite()
+            || smoothing.bandwidth <= 0.0
+            || !smoothing.minimum.is_finite()
+            || !smoothing.maximum.is_finite()
+            || smoothing.minimum >= smoothing.maximum
+            || !(smoothing.maximum - smoothing.minimum).is_finite()
+        {
+            return Err("numeric smoothing requires unique numeric variables, positive finite bandwidth and finite ordered bounds".into());
+        }
+    }
+    if !config.numeric_interpolation.is_empty()
+        && !matches!(
+            config.generator,
+            FlatGenerator::LearnedBinnedForest
+                | FlatGenerator::RegularizedBinnedForest
+                | FlatGenerator::LearnedBinnedDag
+                | FlatGenerator::InteractionBinnedDag
+        )
+    {
+        return Err("numeric interpolation requires a binned forest".into());
+    }
+    let mut interpolation_variables = HashSet::new();
+    for name in &config.numeric_interpolation {
+        let variable = config
+            .variables
+            .iter()
+            .find(|v| v.column == *name)
+            .ok_or("unknown numeric interpolation variable")?;
+        if variable.kind != "numeric"
+            || !interpolation_variables.insert(name)
+            || smoothing_variables.contains(name)
+        {
+            return Err(
+                "numeric interpolation requires unique numeric variables without smoothing overlap"
+                    .into(),
+            );
+        }
+    }
+    if config.generator == FlatGenerator::ConditionalCategorical && config.dependencies.is_empty() {
+        return Err("conditional categorical generation requires dependencies".into());
+    }
+    if !matches!(
+        config.generator,
+        FlatGenerator::ConditionalCategorical
+            | FlatGenerator::LearnedBinnedDag
+            | FlatGenerator::InteractionBinnedDag
+    ) && config.sparse_policy != FlatSparsePolicy::Fail
+    {
+        return Err(
+            "a sparse backoff policy requires a conditional or learned binned DAG generator".into(),
+        );
+    }
+    let mut parent_indexes: Vec<Vec<usize>> = vec![Vec::new(); config.variables.len()];
+    for dependency in &config.dependencies {
+        let parent = config
+            .variables
+            .iter()
+            .position(|v| v.column == dependency.parent)
+            .ok_or("unknown dependency parent")?;
+        let child = config
+            .variables
+            .iter()
+            .position(|v| v.column == dependency.child)
+            .ok_or("unknown dependency child")?;
+        if parent >= child
+            || config.variables[parent].kind != "categorical"
+            || parent_indexes[child].contains(&parent)
+        {
+            return Err(
+                "conditional dependencies must be unique and use earlier categorical parents"
+                    .into(),
+            );
+        }
+        parent_indexes[child].push(parent);
+    }
+    if !config.numeric_associations.is_empty() && config.development_validation_proportion.is_none()
+    {
+        return Err("numeric associations require development validation".into());
+    }
+    let mut seen_numeric_pairs = HashSet::new();
+    for pair in &config.numeric_associations {
+        let first = config
+            .variables
+            .iter()
+            .position(|v| v.column == pair.parent)
+            .ok_or("unknown numeric association variable")?;
+        let second = config
+            .variables
+            .iter()
+            .position(|v| v.column == pair.child)
+            .ok_or("unknown numeric association variable")?;
+        let key = (first.min(second), first.max(second));
+        if first == second
+            || config.variables[first].kind != "numeric"
+            || config.variables[second].kind != "numeric"
+            || !seen_numeric_pairs.insert(key)
+        {
+            return Err(
+                "numeric associations must be distinct numeric variable pairs without duplicates"
+                    .into(),
+            );
+        }
+    }
+    if !config.joint_families.is_empty() && config.development_validation_proportion.is_none() {
+        return Err("joint families require development validation".into());
+    }
+    let mut families = HashSet::new();
+    for family in &config.joint_families {
+        let mut members = family.clone();
+        members.sort();
+        if members.len() < 2
+            || members.windows(2).any(|pair| pair[0] == pair[1])
+            || !families.insert(members.clone())
+            || members.iter().any(|name| {
+                config
+                    .variables
+                    .iter()
+                    .find(|v| &v.column == name)
+                    .is_none_or(|v| v.kind != "categorical")
+            })
+        {
+            return Err(
+                "joint families require unique categorical variables and no duplicate families"
+                    .into(),
+            );
+        }
+    }
+    if !config.utility_tasks.is_empty() && config.development_validation_proportion.is_none() {
+        return Err("utility tasks require development validation".into());
+    }
+    let mut task_names = HashSet::new();
+    for task in &config.utility_tasks {
+        let predictors: Vec<_> = std::iter::once(&task.predictor)
+            .chain(task.additional_predictors.iter())
+            .collect();
+        let unique_predictors: HashSet<_> = predictors.iter().collect();
+        let target = config.variables.iter().find(|v| v.column == task.target);
+        let labels: HashSet<_> = task
+            .positive_values
+            .iter()
+            .chain(&task.negative_values)
+            .collect();
+        if task.name.trim().is_empty()
+            || !task_names.insert(&task.name)
+            || unique_predictors.len() != predictors.len()
+            || predictors.iter().any(|name| {
+                **name == task.target
+                    || config
+                        .variables
+                        .iter()
+                        .find(|v| &v.column == *name)
+                        .is_none_or(|v| v.kind != "categorical")
+            })
+            || !task.predictor_available_before_target
+            || target.is_none_or(|v| v.kind != "categorical")
+            || task.positive_values.is_empty()
+            || task.negative_values.is_empty()
+            || labels.len() != task.positive_values.len() + task.negative_values.len()
+            || !task.alpha.is_finite()
+            || task.alpha <= 0.0
+            || task.alpha > f64::MAX / 4.0
+            || labels.iter().any(|label| {
+                label.trim().is_empty()
+                    || flat_is_missing(label, target.unwrap())
+                    || !target.unwrap().allowed_values.contains(label)
+                    || target.unwrap().structural_absence_values.contains(label)
+            })
+        {
+            return Err("invalid utility task declaration".into());
+        }
+    }
     let id_index = headers
         .iter()
-        .position(|h| h == "no")
-        .ok_or("flat cohort requires a stable row key column named no")?;
+        .position(|h| h == config.row_key_column)
+        .ok_or("flat cohort row key column missing")?;
     let mut rows: BTreeMap<String, Vec<(String, Vec<String>)>> = config
         .allocation_values
         .iter()
@@ -321,6 +1380,12 @@ pub fn describe_flat_csv(
     let mut split_groups = BTreeMap::new();
     let mut partition_values: BTreeMap<String, [Vec<Vec<String>>; 2]> = BTreeMap::new();
     let mut synthetic_values: BTreeMap<String, Vec<Vec<String>>> = BTreeMap::new();
+    let mut sparse_backoffs = Vec::new();
+    let mut learned_dependencies = Vec::new();
+    let mut binned_models = Vec::new();
+    let mut numeric_smoothing = Vec::new();
+    let mut numeric_interpolation = Vec::new();
+    let mut development_validation = Vec::new();
     let mut development_patients = 0;
     let mut holdout_patients = 0;
     for (group, data) in rows {
@@ -340,6 +1405,9 @@ pub fn describe_flat_csv(
             .filter(|(id, _)| development_ids.contains(id.as_str()))
             .map(|(_, row)| row)
             .collect();
+        if development_rows.is_empty() && dev_count < data.len() {
+            return Err("empty development group cannot support empirical generation".into());
+        }
         development_patients += dev_count;
         holdout_patients += ranked.len() - dev_count;
         split_groups.insert(group.clone(), (dev_count, ranked.len() - dev_count));
@@ -356,7 +1424,7 @@ pub fn describe_flat_csv(
                 .collect();
             let missing = data
                 .iter()
-                .filter(|(_, r)| r[j].is_empty() || r[j] == "NA")
+                .filter(|(_, r)| flat_is_missing(&r[j], variable))
                 .count();
             let mut category_counts = BTreeMap::new();
             let mut numbers = Vec::new();
@@ -411,7 +1479,9 @@ pub fn describe_flat_csv(
                     .iter()
                     .filter(|(id, _)| development_ids.contains(id.as_str()) == selected)
                     .collect();
-                partition_rows[part].extend(subset.iter().map(|(_, row)| row.clone()));
+                if j == 0 {
+                    partition_rows[part].extend(subset.iter().map(|(_, row)| row.clone()));
+                }
                 let vals: Vec<_> = subset
                     .iter()
                     .map(|(_, row)| row[j].as_str())
@@ -466,13 +1536,23 @@ pub fn describe_flat_csv(
                     observed: vals.len(),
                     missing: subset
                         .iter()
-                        .filter(|(_, row)| row[j].is_empty() || row[j] == "NA")
+                        .filter(|(_, row)| flat_is_missing(&row[j], variable))
                         .count(),
                     structurally_absent: absent,
                     category_counts: cats,
                     quantiles,
                 });
             }
+        }
+        if let Some(proportion) = config.development_validation_proportion {
+            development_validation.push(flat_development_validation(
+                &group,
+                &data,
+                &development_ids,
+                proportion,
+                config,
+                &parent_indexes,
+            )?);
         }
         let group_size = data.len();
         groups.push(FlatGroupReport {
@@ -492,20 +1572,127 @@ pub fn describe_flat_csv(
             variables: partition_variables[1].clone(),
         });
         partition_values.insert(group_name.clone(), partition_rows);
-        if development_rows.is_empty() && !holdout_groups.last().unwrap().patients.eq(&0) {
-            return Err("empty development group cannot support empirical generation".into());
+        let generator_seed = config.generator_seed.unwrap_or(config.split_seed);
+        let mut synth_state = generator_seed ^ flat_hash(generator_seed, &group_name);
+        let mut backoff_counts = vec![BTreeMap::new(); config.variables.len()];
+        let binned_fit = if matches!(
+            config.generator,
+            FlatGenerator::LearnedBinnedForest
+                | FlatGenerator::RegularizedBinnedForest
+                | FlatGenerator::LearnedBinnedDag
+                | FlatGenerator::InteractionBinnedDag
+        ) {
+            Some(fit_flat_binned_selected(
+                &development_rows,
+                &config.variables,
+                &group_name,
+                config.generator,
+            ))
+        } else {
+            None
+        };
+        let learned_parents = if matches!(
+            config.generator,
+            FlatGenerator::LearnedCategoricalForest | FlatGenerator::LearnedMixedForest
+        ) {
+            let (parents, learned) = fit_flat_ordered_forest(
+                &development_rows,
+                &config.variables,
+                &group_name,
+                config.generator == FlatGenerator::LearnedMixedForest,
+            );
+            learned_dependencies.extend(learned);
+            parents
+        } else {
+            vec![Vec::new(); config.variables.len()]
+        };
+        if let Some(fit) = &binned_fit {
+            learned_dependencies.extend(fit.edges.iter().cloned());
         }
-        let mut synth_state = config.split_seed ^ flat_hash(config.split_seed, &group_name);
-        let synthetic = (0..holdout_groups.last().unwrap().patients)
-            .map(|_| {
-                synth_state = synth_state.wrapping_add(0x9e3779b97f4a7c15);
-                let mut z = synth_state;
-                z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-                z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-                z ^= z >> 31;
-                development_rows[(z as usize) % development_rows.len()].clone()
+        let mut synthetic = (0..holdout_groups.last().unwrap().patients)
+            .map(|attempt| {
+                match config.generator {
+                    FlatGenerator::RowBootstrap => Ok(development_rows
+                        [flat_sample_index(&mut synth_state, development_rows.len())]
+                    .clone()),
+                    FlatGenerator::IndependentMarginals => Ok(sample_flat_marginals(
+                        &development_rows,
+                        config.variables.len(),
+                        &mut synth_state,
+                    )),
+                    FlatGenerator::ConditionalCategorical => sample_flat_conditionals(
+                        &development_rows,
+                        &parent_indexes,
+                        &mut synth_state,
+                        config.sparse_policy,
+                        &mut backoff_counts,
+                    ),
+                    FlatGenerator::LearnedCategoricalForest | FlatGenerator::LearnedMixedForest => {
+                        sample_flat_conditionals(
+                            &development_rows,
+                            &learned_parents,
+                            &mut synth_state,
+                            FlatSparsePolicy::Fail,
+                            &mut backoff_counts,
+                        )
+                    }
+                    FlatGenerator::LearnedBinnedForest
+                    | FlatGenerator::RegularizedBinnedForest
+                    | FlatGenerator::LearnedBinnedDag
+                    | FlatGenerator::InteractionBinnedDag => sample_flat_binned_checked(
+                        &development_rows,
+                        binned_fit.as_ref().expect("binned fit"),
+                        &mut synth_state,
+                        config.sparse_policy,
+                        &mut backoff_counts,
+                    ),
+                }
+                .map_err(|error: Box<dyn Error>| -> Box<dyn Error> {
+                    format!(
+                        "generation stopped after {} accepted rows in the current group: {error}",
+                        attempt
+                    )
+                    .into()
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+        numeric_smoothing.extend(apply_flat_numeric_smoothing(
+            &mut synthetic,
+            &development_rows,
+            config,
+            binned_fit.as_ref(),
+            &group_name,
+            generator_seed,
+        )?);
+        if !config.numeric_interpolation.is_empty() {
+            numeric_interpolation.extend(apply_flat_numeric_interpolation(
+                &mut synthetic,
+                &development_rows,
+                &config.variables,
+                &config.numeric_interpolation,
+                binned_fit.as_ref().expect("validated binned model"),
+                &group_name,
+                generator_seed,
+            ));
+        }
+        if let Some(fit) = &binned_fit {
+            binned_models.push(flat_binned_report(
+                &group_name,
+                fit,
+                &config.variables,
+                &synthetic,
+                &partition_values[&group_name][1],
+            ));
+        }
+        for (index, counts) in backoff_counts.into_iter().enumerate() {
+            if !counts.is_empty() {
+                sparse_backoffs.push(FlatBackoffReport {
+                    allocation: group_name.clone(),
+                    child: config.variables[index].column.clone(),
+                    dropped_parent_counts: counts,
+                });
+            }
+        }
         synthetic_values.insert(group_name, synthetic);
     }
     let mut fidelity = Vec::new();
@@ -695,11 +1882,1452 @@ pub fn describe_flat_csv(
             });
         }
     }
+    let mut joint_generated_vs_holdout = Vec::new();
+    let mut conditional_numeric_generated_vs_holdout = Vec::new();
+    let mut family_generated_vs_holdout = Vec::new();
+    for (group, generated_rows) in &synthetic_values {
+        let holdout_rows = &partition_values[group][1];
+        for dependency in &config.dependencies {
+            let parent = config
+                .variables
+                .iter()
+                .position(|v| v.column == dependency.parent)
+                .expect("validated dependency");
+            let child = config
+                .variables
+                .iter()
+                .position(|v| v.column == dependency.child)
+                .expect("validated dependency");
+            if config.variables[child].kind == "numeric" {
+                conditional_numeric_generated_vs_holdout.extend(flat_conditional_numeric_metrics(
+                    group,
+                    &dependency.parent,
+                    generated_rows,
+                    holdout_rows,
+                    parent,
+                    child,
+                    &config.variables[child],
+                ));
+                continue;
+            }
+            joint_generated_vs_holdout.push(FlatJointMetric {
+                allocation: group.clone(),
+                parent: dependency.parent.clone(),
+                child: dependency.child.clone(),
+                generated_patients: generated_rows.len(),
+                holdout_patients: holdout_rows.len(),
+                total_variation_distance: flat_joint_tvd(
+                    generated_rows,
+                    holdout_rows,
+                    parent,
+                    child,
+                ),
+            });
+        }
+        for edge in learned_dependencies
+            .iter()
+            .filter(|edge: &&FlatLearnedDependency| {
+                edge.allocation == *group
+                    && !matches!(
+                        config.generator,
+                        FlatGenerator::LearnedBinnedForest
+                            | FlatGenerator::RegularizedBinnedForest
+                            | FlatGenerator::LearnedBinnedDag
+                            | FlatGenerator::InteractionBinnedDag
+                    )
+            })
+        {
+            if config
+                .dependencies
+                .iter()
+                .any(|d| d.parent == edge.parent && d.child == edge.child)
+            {
+                continue;
+            }
+            let parent = config
+                .variables
+                .iter()
+                .position(|v| v.column == edge.parent)
+                .expect("learned parent");
+            let child = config
+                .variables
+                .iter()
+                .position(|v| v.column == edge.child)
+                .expect("learned child");
+            if config.variables[child].kind == "numeric" {
+                conditional_numeric_generated_vs_holdout.extend(flat_conditional_numeric_metrics(
+                    group,
+                    &edge.parent,
+                    generated_rows,
+                    holdout_rows,
+                    parent,
+                    child,
+                    &config.variables[child],
+                ));
+                continue;
+            }
+            joint_generated_vs_holdout.push(FlatJointMetric {
+                allocation: group.clone(),
+                parent: edge.parent.clone(),
+                child: edge.child.clone(),
+                generated_patients: generated_rows.len(),
+                holdout_patients: holdout_rows.len(),
+                total_variation_distance: flat_joint_tvd(
+                    generated_rows,
+                    holdout_rows,
+                    parent,
+                    child,
+                ),
+            });
+        }
+        for (child, parents) in parent_indexes.iter().enumerate() {
+            if parents.len() < 2 || config.variables[child].kind != "categorical" {
+                continue;
+            }
+            let mut columns = parents.clone();
+            columns.push(child);
+            family_generated_vs_holdout.push(FlatFamilyMetric {
+                allocation: group.clone(),
+                parents: parents
+                    .iter()
+                    .map(|p| config.variables[*p].column.clone())
+                    .collect(),
+                child: config.variables[child].column.clone(),
+                generated_patients: generated_rows.len(),
+                holdout_patients: holdout_rows.len(),
+                total_variation_distance: flat_family_tvd(generated_rows, holdout_rows, &columns),
+            });
+        }
+    }
     Ok(FlatCohortReport { schema_version: "1".into(), allocation_column: config.allocation_column.clone(), total_patients,
         split: FlatSplitReport { seed: config.split_seed, development_proportion: config.development_proportion, development_patients, holdout_patients, groups: split_groups, algorithm: "FNV-1a 64-bit seeded row-key hash with SplitMix64 finalizer; rank within allocation group and assign rounded proportion to development".into() }, groups,
-        partitions: vec![FlatPartitionReport { partition:"development".into(), patients:development_patients, groups:development_groups }, FlatPartitionReport { partition:"holdout".into(), patients:holdout_patients, groups:holdout_groups }], generated, generated_vs_holdout, fidelity,
-        benchmark: FlatBenchmarkResult { method: "development-fitted empirical complete-patient-row bootstrap generator compared with untouched holdout, stratified by allocation".into(), uncertainty: format!("{}-replicate patient bootstrap for development/holdout metrics; {:.1}% percentile intervals; seed derived from split seed; generated-vs-holdout metrics are point estimates", config.bootstrap_replicates, config.bootstrap_confidence_level*100.0), passed, failed, unavailable, thresholds: config.thresholds.clone() },
-        limitations: vec!["Descriptive group summaries only; no treatment-effect or causal estimate.".into(), "The empirical row-resampling generator preserves observed dependencies but cannot create unseen values or correct source biases.".into(), "Blank and NA tokens are counted as missing; structural absence requires separately adjudicated rules.".into(), "Thresholds are descriptive workflow diagnostics, not clinical standards.".into(), "Bootstrap intervals describe sampling variability conditional on this cohort and split; small strata can be unstable.".into(), "Generated records remain transient; only aggregate synthetic-to-holdout summaries are emitted.".into(), "Rows and identifiers are not included in this report.".into()] })
+        partitions: vec![FlatPartitionReport { partition:"development".into(), patients:development_patients, groups:development_groups }, FlatPartitionReport { partition:"holdout".into(), patients:holdout_patients, groups:holdout_groups }], development_validation, generated, generated_vs_holdout, joint_generated_vs_holdout, conditional_numeric_generated_vs_holdout, family_generated_vs_holdout, sparse_backoffs, learned_dependencies, binned_models, numeric_smoothing, numeric_interpolation, fidelity,
+        benchmark: FlatBenchmarkResult { method: match config.generator { FlatGenerator::RowBootstrap => "development-fitted empirical complete-patient-row bootstrap", FlatGenerator::IndependentMarginals => "development-fitted independent empirical marginal distributions", FlatGenerator::ConditionalCategorical => "development-fitted empirical conditional distributions with categorical parents", FlatGenerator::LearnedCategoricalForest => "development-fitted ordered categorical dependency forest", FlatGenerator::LearnedMixedForest => "development-fitted ordered mixed-child dependency forest", FlatGenerator::LearnedBinnedForest => "development-fitted ordered binned mixed-type dependency forest", FlatGenerator::RegularizedBinnedForest => "development-fitted penalized ordered binned mixed-type dependency forest", FlatGenerator::LearnedBinnedDag => "development-fitted penalized ordered two-parent binned dependency model", FlatGenerator::InteractionBinnedDag => "development-fitted binned dependency model with pair interaction search" }.to_owned() + " compared with designated holdout, stratified by allocation", generator_seed: config.generator_seed.unwrap_or(config.split_seed), sparse_policy: config.sparse_policy, uncertainty: format!("{}-replicate patient bootstrap for development/holdout metrics; {:.1}% percentile intervals; seed derived from split seed; generated-vs-holdout metrics are point estimates", config.bootstrap_replicates, config.bootstrap_confidence_level*100.0), passed, failed, unavailable, thresholds: config.thresholds.clone() },
+        limitations: vec!["Descriptive group summaries only; no treatment-effect or causal estimate.".into(), match config.generator { FlatGenerator::RowBootstrap => "Row resampling reproduces development rows before optional numeric smoothing.", FlatGenerator::IndependentMarginals => "Independent marginal sampling can create new combinations but does not model dependencies between variables or their missingness, and can create implausible records.", FlatGenerator::ConditionalCategorical => "Conditional sampling models only declared relationships with categorical parents, including recorded missing tokens; sparse cells may be unstable and other combinations can be implausible. The configured sparse policy determines whether unsupported combinations fail or drop parents.", FlatGenerator::LearnedCategoricalForest => "Learned categorical associations depend on the supplied order, include missing tokens, and may overfit sparse or high-cardinality categories. Numeric variables are sampled independently. Edges are descriptive, not causal.", FlatGenerator::LearnedMixedForest => "Learned associations depend on the supplied order and may overfit sparse or high-cardinality categories. Numeric parent selection uses development quartile bins and raw missing and structural-absence states; numeric samples remain empirical. Edges are descriptive, not causal.", FlatGenerator::LearnedBinnedForest => "Learned associations depend on supplied order and development quantile bins; sparse and high-cardinality states can overfit. Numeric samples remain empirical and binned joint comparisons lose within-bin information. Edges are descriptive, not causal.", FlatGenerator::RegularizedBinnedForest => "Penalized association selection depends on supplied order and data-derived bins; its penalty does not prevent overfitting or establish significance. Numeric values remain empirical, and binned comparisons lose within-bin information. Edges are descriptive, not causal.", FlatGenerator::LearnedBinnedDag => "Greedy two-parent selection depends on order and bins and can miss interactions or overfit. Sparse combinations follow the configured backoff policy. Edges are descriptive, not causal.", FlatGenerator::InteractionBinnedDag => "Pair interaction search considers pairs only when no single parent is selected; searching many pairs can overfit. Sparse combinations follow the configured backoff policy. Edges are descriptive, not causal." }.into(), "Holdout independence and prior use cannot be verified by this report.".into(), "Optional numeric smoothing or interpolation can create unseen values; neither corrects source biases or guarantees privacy.".into(), "Blank and NA tokens are counted as missing unless explicitly declared structural absence; structural absence requires separately adjudicated rules.".into(), "Joint comparisons treat distinct raw missing tokens as separate states; results may be sensitive.".into(), "Numeric conditional comparisons are pairwise; full multi-parent numeric relationships and uncertainty are not evaluated.".into(), "Utility scores use categorical predictor states, declared timing and binary labels; training sizes can differ, and they do not establish clinical or causal validity.".into(), "Thresholds are descriptive workflow diagnostics, not clinical standards.".into(), "Bootstrap intervals describe sampling variability conditional on this cohort and split; small strata can be unstable.".into(), "Generated records remain transient; only aggregate synthetic-to-holdout summaries are emitted.".into(), "Rows and identifiers are not included in this report.".into()] })
+}
+
+// Fit smoothed conditional frequencies; unseen states use the smoothed overall rate.
+fn flat_utility_score(
+    training: &[&Vec<String>],
+    validation: &[Vec<String>],
+    task: &FlatUtilityTask,
+    predictors: &[usize],
+    target: usize,
+) -> FlatUtilityScore {
+    let label = |value: &String| {
+        if task.positive_values.contains(value) {
+            Some(1.0)
+        } else if task.negative_values.contains(value) {
+            Some(0.0)
+        } else {
+            None
+        }
+    };
+    let mut states: BTreeMap<Vec<&str>, (usize, usize)> = BTreeMap::new();
+    let (mut total, mut positive) = (0usize, 0usize);
+    for row in training {
+        if let Some(y) = label(&row[target]) {
+            let counts = states
+                .entry(predictors.iter().map(|&i| row[i].as_str()).collect())
+                .or_default();
+            counts.0 += 1;
+            counts.1 += y as usize;
+            total += 1;
+            positive += y as usize;
+        }
+    }
+    let (mut n, mut unseen, mut loss) = (0usize, 0usize, 0.0);
+    for row in validation {
+        if let Some(y) = label(&row[target]) {
+            let key: Vec<_> = predictors.iter().map(|&i| row[i].as_str()).collect();
+            let (count, positives) = match states.get(&key) {
+                Some(&counts) => counts,
+                None => {
+                    unseen += 1;
+                    (total, positive)
+                }
+            };
+            let probability = (positives as f64 + task.alpha) / (count as f64 + 2.0 * task.alpha);
+            loss += (probability - y).powi(2);
+            n += 1;
+        }
+    }
+    FlatUtilityScore {
+        training_labeled: total,
+        training_unlabeled: training.len() - total,
+        validation_labeled: n,
+        unseen_predictor: unseen,
+        brier_score: (total > 0 && n > 0).then_some(loss / n as f64),
+    }
+}
+
+fn flat_development_validation(
+    group: &str,
+    data: &[(String, Vec<String>)],
+    development_ids: &HashSet<&str>,
+    proportion: f64,
+    config: &FlatCohortConfig,
+    configured_parents: &[Vec<usize>],
+) -> Result<FlatDevelopmentValidation, Box<dyn Error>> {
+    // A domain-separated seed prevents reusing the outer ranking for the inner split.
+    let split_seed = config
+        .development_validation_seed
+        .unwrap_or(config.split_seed ^ 0x7661_6c69_6461_7465);
+    let generator_seed = config.generator_seed.unwrap_or(config.split_seed) ^ 0x696e_6e65_725f_6765;
+    let mut ranked: Vec<_> = data
+        .iter()
+        .filter(|(id, _)| development_ids.contains(id.as_str()))
+        .map(|(id, _)| (flat_hash(split_seed, id), id.as_str()))
+        .collect();
+    ranked.sort();
+    let validation_count = (ranked.len() as f64 * proportion).round() as usize;
+    if validation_count == 0 || validation_count == ranked.len() {
+        return Err(format!("development validation requires nonempty training and validation partitions in group {group}").into());
+    }
+    let validation_ids: HashSet<_> = ranked
+        .iter()
+        .take(validation_count)
+        .map(|(_, id)| *id)
+        .collect();
+    let training: Vec<_> = data
+        .iter()
+        .filter(|(id, _)| {
+            development_ids.contains(id.as_str()) && !validation_ids.contains(id.as_str())
+        })
+        .map(|(_, row)| row)
+        .collect();
+    let validation: Vec<_> = data
+        .iter()
+        .filter(|(id, _)| validation_ids.contains(id.as_str()))
+        .map(|(_, row)| row.clone())
+        .collect();
+    let binned_fit = if matches!(
+        config.generator,
+        FlatGenerator::LearnedBinnedForest
+            | FlatGenerator::RegularizedBinnedForest
+            | FlatGenerator::LearnedBinnedDag
+            | FlatGenerator::InteractionBinnedDag
+    ) {
+        Some(fit_flat_binned_selected(
+            &training,
+            &config.variables,
+            group,
+            config.generator,
+        ))
+    } else {
+        None
+    };
+    let (learned_parents, mut learned_dependencies) = if matches!(
+        config.generator,
+        FlatGenerator::LearnedCategoricalForest | FlatGenerator::LearnedMixedForest
+    ) {
+        fit_flat_ordered_forest(
+            &training,
+            &config.variables,
+            group,
+            config.generator == FlatGenerator::LearnedMixedForest,
+        )
+    } else {
+        (vec![Vec::new(); config.variables.len()], Vec::new())
+    };
+    if let Some(fit) = &binned_fit {
+        learned_dependencies.extend(fit.edges.iter().cloned());
+    }
+    let mut state = generator_seed ^ flat_hash(generator_seed, group);
+    let mut counts = vec![BTreeMap::new(); config.variables.len()];
+    let mut generated: Vec<Vec<String>> = (0..validation.len())
+        .map(|_| match config.generator {
+            FlatGenerator::RowBootstrap => {
+                Ok(training[flat_sample_index(&mut state, training.len())].clone())
+            }
+            FlatGenerator::IndependentMarginals => Ok(sample_flat_marginals(
+                &training,
+                config.variables.len(),
+                &mut state,
+            )),
+            FlatGenerator::ConditionalCategorical => sample_flat_conditionals(
+                &training,
+                configured_parents,
+                &mut state,
+                config.sparse_policy,
+                &mut counts,
+            ),
+            FlatGenerator::LearnedCategoricalForest | FlatGenerator::LearnedMixedForest => {
+                sample_flat_conditionals(
+                    &training,
+                    &learned_parents,
+                    &mut state,
+                    FlatSparsePolicy::Fail,
+                    &mut counts,
+                )
+            }
+            FlatGenerator::LearnedBinnedForest
+            | FlatGenerator::RegularizedBinnedForest
+            | FlatGenerator::LearnedBinnedDag
+            | FlatGenerator::InteractionBinnedDag => sample_flat_binned_checked(
+                &training,
+                binned_fit.as_ref().expect("binned fit"),
+                &mut state,
+                config.sparse_policy,
+                &mut counts,
+            ),
+        })
+        .collect::<Result<_, Box<dyn Error>>>()?;
+    let numeric_smoothing = apply_flat_numeric_smoothing(
+        &mut generated,
+        &training,
+        config,
+        binned_fit.as_ref(),
+        group,
+        generator_seed,
+    )?;
+    let numeric_interpolation = if config.numeric_interpolation.is_empty() {
+        Vec::new()
+    } else {
+        apply_flat_numeric_interpolation(
+            &mut generated,
+            &training,
+            &config.variables,
+            &config.numeric_interpolation,
+            binned_fit.as_ref().expect("validated binned model"),
+            group,
+            generator_seed,
+        )
+    };
+    let mut categorical_pairs = Vec::new();
+    let mut numeric_pairs = Vec::new();
+    for (child, parents) in configured_parents.iter().enumerate() {
+        for &parent in parents {
+            if config.variables[child].kind == "numeric" {
+                numeric_pairs.extend(flat_conditional_numeric_metrics(
+                    group,
+                    &config.variables[parent].column,
+                    &generated,
+                    &validation,
+                    parent,
+                    child,
+                    &config.variables[child],
+                ));
+            } else {
+                categorical_pairs.push(FlatJointMetric {
+                    allocation: group.into(),
+                    parent: config.variables[parent].column.clone(),
+                    child: config.variables[child].column.clone(),
+                    generated_patients: generated.len(),
+                    holdout_patients: validation.len(),
+                    total_variation_distance: flat_joint_tvd(
+                        &generated,
+                        &validation,
+                        parent,
+                        child,
+                    ),
+                });
+            }
+        }
+    }
+    let sparse_backoffs = counts
+        .into_iter()
+        .enumerate()
+        .filter(|(_, counts)| !counts.is_empty())
+        .map(|(i, dropped_parent_counts)| FlatBackoffReport {
+            allocation: group.into(),
+            child: config.variables[i].column.clone(),
+            dropped_parent_counts,
+        })
+        .collect();
+    let numeric_associations = config
+        .numeric_associations
+        .iter()
+        .map(|pair| {
+            let first = config
+                .variables
+                .iter()
+                .position(|v| v.column == pair.parent)
+                .expect("validated numeric pair");
+            let second = config
+                .variables
+                .iter()
+                .position(|v| v.column == pair.child)
+                .expect("validated numeric pair");
+            let (generated_complete_pairs, generated_spearman) =
+                flat_spearman(&generated, &config.variables, first, second);
+            let (validation_complete_pairs, validation_spearman) =
+                flat_spearman(&validation, &config.variables, first, second);
+            FlatNumericAssociation {
+                first: pair.parent.clone(),
+                second: pair.child.clone(),
+                generated_complete_pairs,
+                validation_complete_pairs,
+                generated_spearman,
+                validation_spearman,
+                absolute_difference: generated_spearman
+                    .zip(validation_spearman)
+                    .map(|(a, b)| (a - b).abs()),
+            }
+        })
+        .collect();
+    Ok(FlatDevelopmentValidation {
+        group: group.into(),
+        split_seed,
+        generator_seed,
+        training_patients: training.len(),
+        validation_patients: validation.len(),
+        generated: summarize_flat_rows(group, &generated, &config.variables),
+        validation: summarize_flat_rows(group, &validation, &config.variables),
+        categorical_pairs,
+        numeric_pairs,
+        numeric_associations,
+        joint_families: config
+            .joint_families
+            .iter()
+            .map(|family| {
+                let columns: Vec<_> = family
+                    .iter()
+                    .map(|name| {
+                        config
+                            .variables
+                            .iter()
+                            .position(|v| &v.column == name)
+                            .expect("validated family")
+                    })
+                    .collect();
+                FlatJointFamilyMetric {
+                    variables: family.clone(),
+                    generated_patients: generated.len(),
+                    validation_patients: validation.len(),
+                    total_variation_distance: flat_family_tvd(&generated, &validation, &columns),
+                }
+            })
+            .collect(),
+        utility: config
+            .utility_tasks
+            .iter()
+            .map(|task| {
+                let predictors: Vec<_> = std::iter::once(&task.predictor)
+                    .chain(task.additional_predictors.iter())
+                    .map(|name| {
+                        config
+                            .variables
+                            .iter()
+                            .position(|v| &v.column == name)
+                            .expect("validated predictor")
+                    })
+                    .collect();
+                let target = config
+                    .variables
+                    .iter()
+                    .position(|v| v.column == task.target)
+                    .expect("validated target");
+                let synthetic: Vec<_> = generated.iter().collect();
+                let real_training =
+                    flat_utility_score(&training, &validation, task, &predictors, target);
+                let synthetic_training =
+                    flat_utility_score(&synthetic, &validation, task, &predictors, target);
+                FlatUtilityReport {
+                    task: task.name.clone(),
+                    validation_unlabeled: validation.len() - real_training.validation_labeled,
+                    real_training,
+                    synthetic_training,
+                }
+            })
+            .collect(),
+        exact_matches: config
+            .exact_match_diagnostics
+            .then(|| flat_exact_matches(&training, &validation, &generated)),
+        numeric_smoothing,
+        numeric_interpolation,
+        learned_dependencies,
+        binned_model: binned_fit
+            .as_ref()
+            .map(|fit| flat_binned_report(group, fit, &config.variables, &generated, &validation)),
+        sparse_backoffs,
+    })
+}
+
+fn flat_exact_matches(
+    training: &[&Vec<String>],
+    validation: &[Vec<String>],
+    generated: &[Vec<String>],
+) -> FlatExactMatches {
+    let training_set: HashSet<&[String]> = training.iter().map(|row| row.as_slice()).collect();
+    let validation_set: HashSet<&[String]> = validation.iter().map(|row| row.as_slice()).collect();
+    let generated_set: HashSet<&[String]> = generated.iter().map(|row| row.as_slice()).collect();
+    FlatExactMatches {
+        training_patients: training.len(),
+        validation_patients: validation.len(),
+        generated_patients: generated.len(),
+        generated_matching_training: generated
+            .iter()
+            .filter(|row| training_set.contains(row.as_slice()))
+            .count(),
+        generated_matching_validation: generated
+            .iter()
+            .filter(|row| validation_set.contains(row.as_slice()))
+            .count(),
+        validation_matching_training: validation
+            .iter()
+            .filter(|row| training_set.contains(row.as_slice()))
+            .count(),
+        duplicate_generated_rows: generated.len() - generated_set.len(),
+    }
+}
+
+fn flat_spearman(
+    rows: &[Vec<String>],
+    variables: &[FlatVariable],
+    first: usize,
+    second: usize,
+) -> (usize, Option<f64>) {
+    let observed = |value: &str, variable: &FlatVariable| -> Option<f64> {
+        if flat_is_missing(value, variable)
+            || variable
+                .structural_absence_values
+                .iter()
+                .any(|v| v == value)
+        {
+            None
+        } else {
+            value.parse::<f64>().ok().filter(|x| x.is_finite())
+        }
+    };
+    let pairs: Vec<_> = rows
+        .iter()
+        .filter_map(|row| {
+            Some((
+                observed(&row[first], &variables[first])?,
+                observed(&row[second], &variables[second])?,
+            ))
+        })
+        .collect();
+    let n = pairs.len();
+    if n < 2 {
+        return (n, None);
+    }
+    let ranks = |column: usize| {
+        let mut values: Vec<_> = pairs
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (if column == 0 { p.0 } else { p.1 }, i))
+            .collect();
+        values.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut ranks = vec![0.0; n];
+        let mut start = 0;
+        while start < n {
+            let mut end = start + 1;
+            while end < n && values[end].0 == values[start].0 {
+                end += 1;
+            }
+            let rank = (start + end - 1) as f64 / 2.0;
+            for &(_, index) in &values[start..end] {
+                ranks[index] = rank;
+            }
+            start = end;
+        }
+        ranks
+    };
+    let x = ranks(0);
+    let y = ranks(1);
+    let mean = (n - 1) as f64 / 2.0;
+    let covariance: f64 = x.iter().zip(&y).map(|(a, b)| (a - mean) * (b - mean)).sum();
+    let xx: f64 = x.iter().map(|a| (a - mean).powi(2)).sum();
+    let yy: f64 = y.iter().map(|a| (a - mean).powi(2)).sum();
+    let correlation = if xx > 0.0 && yy > 0.0 {
+        Some((covariance / (xx.sqrt() * yy.sqrt())).clamp(-1.0, 1.0))
+    } else {
+        None
+    };
+    (n, correlation)
+}
+
+fn flat_random_u64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e3779b97f4a7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    z ^ (z >> 31)
+}
+
+fn flat_sample_index(state: &mut u64, len: usize) -> usize {
+    assert!(len > 0, "cannot sample an index from an empty collection");
+    let bound = len as u64;
+    let threshold = bound.wrapping_neg() % bound;
+    loop {
+        let value = flat_random_u64(state);
+        if value >= threshold {
+            return (value % bound) as usize;
+        }
+    }
+}
+
+fn apply_flat_numeric_smoothing(
+    generated: &mut [Vec<String>],
+    training: &[&Vec<String>],
+    config: &FlatCohortConfig,
+    fit: Option<&FlatBinnedFit>,
+    group: &str,
+    generator_seed: u64,
+) -> Result<Vec<FlatSmoothingReport>, Box<dyn Error>> {
+    let mut random_state =
+        generator_seed ^ flat_hash(generator_seed, group) ^ 0x736d_6f6f_7468_696e;
+    let mut reports = Vec::new();
+    for smoothing in &config.numeric_smoothing {
+        let index = config
+            .variables
+            .iter()
+            .position(|v| v.column == smoothing.variable)
+            .expect("validated smoothing variable");
+        let variable = &config.variables[index];
+        let observed = |value: &str| -> Option<f64> {
+            if flat_is_missing(value, variable)
+                || variable
+                    .structural_absence_values
+                    .iter()
+                    .any(|v| v == value)
+            {
+                None
+            } else {
+                value.parse::<f64>().ok()
+            }
+        };
+        for row in training {
+            if let Some(value) = observed(&row[index]) {
+                if value < smoothing.minimum || value > smoothing.maximum {
+                    return Err(format!(
+                        "training value outside numeric smoothing bounds for {} in group {group}",
+                        variable.column
+                    )
+                    .into());
+                }
+            }
+        }
+        let mut attempted = 0;
+        let mut changed = 0;
+        for row in generated.iter_mut() {
+            let Some(value) = observed(&row[index]) else {
+                continue;
+            };
+            attempted += 1;
+            let lo = (value - smoothing.bandwidth).max(smoothing.minimum);
+            let hi = (value + smoothing.bandwidth).min(smoothing.maximum);
+            if lo >= hi {
+                continue;
+            }
+            let original_state =
+                fit.map(|model| flat_binned_state(&row[index], variable, &model.cuts[index]));
+            for _ in 0..16 {
+                let unit =
+                    (flat_random_u64(&mut random_state) >> 11) as f64 / ((1_u64 << 53) as f64);
+                let candidate = lo + (hi - lo) * unit;
+                if !candidate.is_finite() || candidate == value {
+                    continue;
+                }
+                let text = candidate.to_string();
+                if variable.structural_absence_values.contains(&text) {
+                    continue;
+                }
+                if let (Some(model), Some(original)) = (fit, &original_state) {
+                    if flat_binned_state(&text, variable, &model.cuts[index]) != *original {
+                        continue;
+                    }
+                }
+                row[index] = text;
+                changed += 1;
+                break;
+            }
+        }
+        reports.push(FlatSmoothingReport {
+            allocation: group.into(),
+            variable: variable.column.clone(),
+            observed_candidates: attempted,
+            changed,
+            unchanged: attempted - changed,
+        });
+    }
+    Ok(reports)
+}
+
+fn sample_flat_marginals(rows: &[&Vec<String>], columns: usize, state: &mut u64) -> Vec<String> {
+    (0..columns)
+        .map(|j| rows[flat_sample_index(state, rows.len())][j].clone())
+        .collect()
+}
+
+fn apply_flat_numeric_interpolation(
+    generated: &mut [Vec<String>],
+    training: &[&Vec<String>],
+    variables: &[FlatVariable],
+    interpolation_columns: &[String],
+    fit: &FlatBinnedFit,
+    group: &str,
+    generator_seed: u64,
+) -> Vec<FlatSmoothingReport> {
+    let mut random_state =
+        generator_seed ^ flat_hash(generator_seed, group) ^ 0x696e_7465_7270_6f6c;
+    let mut reports = Vec::new();
+    for name in interpolation_columns {
+        let index = variables
+            .iter()
+            .position(|v| v.column == *name)
+            .expect("validated interpolation variable");
+        let variable = &variables[index];
+        let mut attempted = 0;
+        let mut changed = 0;
+        for row in generated.iter_mut() {
+            let child_state = flat_binned_state(&row[index], variable, &fit.cuts[index]);
+            if !child_state.starts_with("bin:") {
+                continue;
+            }
+            let value = row[index].parse::<f64>().expect("validated numeric value");
+            attempted += 1;
+            let parent_states: Vec<_> = fit.parents[index]
+                .iter()
+                .map(|&parent| {
+                    (
+                        parent,
+                        flat_binned_state(&row[parent], &variables[parent], &fit.cuts[parent]),
+                    )
+                })
+                .collect();
+            let mut candidates: Vec<f64> = training
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| {
+                    fit.states[*i][index] == child_state
+                        && parent_states
+                            .iter()
+                            .all(|(parent, state)| fit.states[*i][*parent] == *state)
+                })
+                .filter_map(|(_, training_row)| training_row[index].parse::<f64>().ok())
+                .collect();
+            candidates.sort_by(f64::total_cmp);
+            candidates.dedup_by(|a, b| *a == *b);
+            let position = candidates.partition_point(|candidate| *candidate < value);
+            if candidates.get(position).copied() != Some(value) {
+                continue;
+            }
+            let mut neighbors = Vec::new();
+            if position > 0 {
+                neighbors.push(candidates[position - 1]);
+            }
+            if position + 1 < candidates.len() {
+                neighbors.push(candidates[position + 1]);
+            }
+            neighbors.retain(|neighbor| (*neighbor - value).is_finite());
+            if neighbors.is_empty() {
+                continue;
+            }
+            for _ in 0..16 {
+                let neighbor = neighbors[flat_sample_index(&mut random_state, neighbors.len())];
+                let unit =
+                    (flat_random_u64(&mut random_state) >> 11) as f64 / ((1_u64 << 53) as f64);
+                let candidate = value + (neighbor - value) * unit;
+                if !candidate.is_finite()
+                    || candidate <= value.min(neighbor)
+                    || candidate >= value.max(neighbor)
+                {
+                    continue;
+                }
+                let text = candidate.to_string();
+                if variable.structural_absence_values.contains(&text)
+                    || flat_binned_state(&text, variable, &fit.cuts[index]) != child_state
+                {
+                    continue;
+                }
+                row[index] = text;
+                changed += 1;
+                break;
+            }
+        }
+        reports.push(FlatSmoothingReport {
+            allocation: group.into(),
+            variable: name.clone(),
+            observed_candidates: attempted,
+            changed,
+            unchanged: attempted - changed,
+        });
+    }
+    reports
+}
+
+struct FlatBinnedFit {
+    cuts: Vec<Vec<f64>>,
+    states: Vec<Vec<String>>,
+    parents: Vec<Vec<usize>>,
+    edges: Vec<FlatLearnedDependency>,
+}
+
+fn flat_binned_state(value: &str, variable: &FlatVariable, cuts: &[f64]) -> String {
+    if variable.kind == "numeric"
+        && !variable
+            .structural_absence_values
+            .iter()
+            .any(|v| v == value)
+    {
+        if let Ok(number) = value.parse::<f64>() {
+            return format!("bin:{}", cuts.partition_point(|cut| number > *cut));
+        }
+    }
+    format!("raw:{value}")
+}
+
+fn fit_flat_binned_forest(
+    rows: &[&Vec<String>],
+    variables: &[FlatVariable],
+    group: &str,
+    regularized: bool,
+) -> FlatBinnedFit {
+    let cuts: Vec<Vec<f64>> = variables
+        .iter()
+        .enumerate()
+        .map(|(i, variable)| {
+            if variable.kind != "numeric" {
+                return Vec::new();
+            }
+            let mut values: Vec<f64> = rows
+                .iter()
+                .filter(|row| !variable.structural_absence_values.contains(&row[i]))
+                .filter_map(|row| row[i].parse::<f64>().ok())
+                .collect();
+            values.sort_by(f64::total_cmp);
+            if values.is_empty() {
+                Vec::new()
+            } else {
+                (1..4).map(|j| values[(values.len() - 1) * j / 4]).collect()
+            }
+        })
+        .collect();
+    let states: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| {
+            variables
+                .iter()
+                .enumerate()
+                .map(|(i, variable)| flat_binned_state(&row[i], variable, &cuts[i]))
+                .collect()
+        })
+        .collect();
+    let state_refs: Vec<_> = states.iter().collect();
+    let mut categorical_variables = variables.to_vec();
+    for variable in &mut categorical_variables {
+        variable.kind = "categorical".into();
+    }
+    let (parents, edges) = if regularized {
+        fit_flat_penalized_forest(&state_refs, &categorical_variables, group)
+    } else {
+        fit_flat_ordered_forest(&state_refs, &categorical_variables, group, false)
+    };
+    FlatBinnedFit {
+        cuts,
+        states,
+        parents,
+        edges,
+    }
+}
+
+// Add one earlier parent when its conditional information exceeds a BIC-like
+// penalty. Greedy selection does not discover purely synergistic pairs.
+fn fit_flat_binned_selected(
+    rows: &[&Vec<String>],
+    variables: &[FlatVariable],
+    group: &str,
+    generator: FlatGenerator,
+) -> FlatBinnedFit {
+    let mut fit = fit_flat_binned_forest(
+        rows,
+        variables,
+        group,
+        generator != FlatGenerator::LearnedBinnedForest,
+    );
+    if !matches!(
+        generator,
+        FlatGenerator::LearnedBinnedDag | FlatGenerator::InteractionBinnedDag
+    ) || rows.is_empty()
+    {
+        return fit;
+    }
+    let n = rows.len() as f64;
+    for child in 0..variables.len() {
+        let Some(&first) = fit.parents[child].first() else {
+            if generator == FlatGenerator::InteractionBinnedDag {
+                fit_flat_joint_parent_pair(&mut fit, variables, group, child);
+            }
+            continue;
+        };
+        let mut best: Option<(usize, f64, f64)> = None;
+        for candidate in 0..child {
+            if candidate == first {
+                continue;
+            }
+            let mut first_counts = BTreeMap::new();
+            let mut first_candidate = BTreeMap::new();
+            let mut first_child = BTreeMap::new();
+            let mut joint = BTreeMap::new();
+            let mut candidate_states = BTreeSet::new();
+            let mut child_states = BTreeSet::new();
+            for row in &fit.states {
+                let (a, b, c) = (
+                    row[first].as_str(),
+                    row[candidate].as_str(),
+                    row[child].as_str(),
+                );
+                *first_counts.entry(a).or_insert(0usize) += 1;
+                *first_candidate.entry((a, b)).or_insert(0usize) += 1;
+                *first_child.entry((a, c)).or_insert(0usize) += 1;
+                *joint.entry((a, b, c)).or_insert(0usize) += 1;
+                candidate_states.insert(b);
+                child_states.insert(c);
+            }
+            let information: f64 = joint
+                .iter()
+                .map(|(&(a, b, c), &count)| {
+                    let count = count as f64;
+                    count / n
+                        * (count * first_counts[a] as f64
+                            / (first_candidate[&(a, b)] as f64 * first_child[&(a, c)] as f64))
+                            .ln()
+                })
+                .sum();
+            let degrees = first_counts.len() as f64
+                * candidate_states.len().saturating_sub(1) as f64
+                * child_states.len().saturating_sub(1) as f64;
+            let gain = information - degrees * n.ln() / (2.0 * n);
+            if gain > 1e-12 && best.is_none_or(|(_, _, best_gain)| gain > best_gain + 1e-12) {
+                best = Some((candidate, information, gain));
+            }
+        }
+        if let Some((candidate, information, gain)) = best {
+            fit.parents[child].push(candidate);
+            fit.edges.push(FlatLearnedDependency {
+                allocation: group.into(),
+                parent: variables[candidate].column.clone(),
+                child: variables[child].column.clone(),
+                mutual_information_nats: information,
+                conditioned_on: Some(variables[first].column.clone()),
+                joint_selection_gain_nats: None,
+                penalized_gain_nats: Some(gain),
+                development_patients: rows.len(),
+            });
+        }
+    }
+    fit
+}
+
+// Jointly evaluate pairs only for children with no penalized single parent.
+// The chosen pair's score is relative to an independent child, not an edge score.
+fn fit_flat_joint_parent_pair(
+    fit: &mut FlatBinnedFit,
+    variables: &[FlatVariable],
+    group: &str,
+    child: usize,
+) {
+    let n = fit.states.len() as f64;
+    let mut best: Option<(usize, usize, f64, f64, f64)> = None;
+    for a in 0..child {
+        for b in a + 1..child {
+            let mut a_counts = BTreeMap::new();
+            let mut child_counts = BTreeMap::new();
+            let mut ac = BTreeMap::new();
+            let mut ab = BTreeMap::new();
+            let mut abc = BTreeMap::new();
+            for row in &fit.states {
+                let (x, y, z) = (row[a].as_str(), row[b].as_str(), row[child].as_str());
+                *a_counts.entry(x).or_insert(0usize) += 1;
+                *child_counts.entry(z).or_insert(0usize) += 1;
+                *ac.entry((x, z)).or_insert(0usize) += 1;
+                *ab.entry((x, y)).or_insert(0usize) += 1;
+                *abc.entry((x, y, z)).or_insert(0usize) += 1;
+            }
+            let joint_info: f64 = abc
+                .iter()
+                .map(|(&(x, y, z), &count)| {
+                    let k = count as f64;
+                    k / n * (k * n / (ab[&(x, y)] as f64 * child_counts[z] as f64)).ln()
+                })
+                .sum();
+            let first_info: f64 = ac
+                .iter()
+                .map(|(&(x, z), &count)| {
+                    let k = count as f64;
+                    k / n * (k * n / (a_counts[x] as f64 * child_counts[z] as f64)).ln()
+                })
+                .sum();
+            let degrees =
+                ab.len().saturating_sub(1) as f64 * child_counts.len().saturating_sub(1) as f64;
+            let gain = joint_info - degrees * n.ln() / (2.0 * n);
+            if gain > 1e-12 && best.is_none_or(|(_, _, _, _, old)| gain > old + 1e-12) {
+                best = Some((a, b, first_info, joint_info, gain));
+            }
+        }
+    }
+    if let Some((a, b, first_info, joint_info, gain)) = best {
+        fit.parents[child].extend([a, b]);
+        fit.edges.push(FlatLearnedDependency {
+            allocation: group.into(),
+            parent: variables[a].column.clone(),
+            child: variables[child].column.clone(),
+            mutual_information_nats: first_info,
+            conditioned_on: None,
+            joint_selection_gain_nats: Some(gain),
+            penalized_gain_nats: None,
+            development_patients: fit.states.len(),
+        });
+        fit.edges.push(FlatLearnedDependency {
+            allocation: group.into(),
+            parent: variables[b].column.clone(),
+            child: variables[child].column.clone(),
+            mutual_information_nats: (joint_info - first_info).max(0.0),
+            conditioned_on: Some(variables[a].column.clone()),
+            joint_selection_gain_nats: Some(gain),
+            penalized_gain_nats: None,
+            development_patients: fit.states.len(),
+        });
+    }
+}
+
+fn fit_flat_penalized_forest(
+    rows: &[&Vec<String>],
+    variables: &[FlatVariable],
+    group: &str,
+) -> (Vec<Vec<usize>>, Vec<FlatLearnedDependency>) {
+    let mut parents = vec![Vec::new(); variables.len()];
+    let mut edges = Vec::new();
+    if rows.is_empty() {
+        return (parents, edges);
+    }
+    let n = rows.len() as f64;
+    for child in 0..variables.len() {
+        let mut child_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for row in rows {
+            *child_counts.entry(&row[child]).or_default() += 1;
+        }
+        let mut best = None;
+        let mut best_gain = 0.0;
+        for parent in 0..child {
+            let mut parent_counts: BTreeMap<&str, usize> = BTreeMap::new();
+            let mut joint: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+            for row in rows {
+                *parent_counts.entry(&row[parent]).or_default() += 1;
+                *joint.entry((&row[parent], &row[child])).or_default() += 1;
+            }
+            let information: f64 = joint
+                .iter()
+                .map(|((p, c), count)| {
+                    let count = *count as f64;
+                    count / n
+                        * (count * n / (parent_counts[p] as f64 * child_counts[c] as f64)).ln()
+                })
+                .sum();
+            let degrees = (parent_counts.len().saturating_sub(1) as f64)
+                * (child_counts.len().saturating_sub(1) as f64);
+            let gain = information - degrees * n.ln() / (2.0 * n);
+            if gain > best_gain + 1e-12 {
+                best = Some((parent, information));
+                best_gain = gain;
+            }
+        }
+        if let Some((parent, information)) = best {
+            parents[child].push(parent);
+            edges.push(FlatLearnedDependency {
+                allocation: group.into(),
+                parent: variables[parent].column.clone(),
+                child: variables[child].column.clone(),
+                mutual_information_nats: information,
+                conditioned_on: None,
+                joint_selection_gain_nats: None,
+                penalized_gain_nats: Some(best_gain),
+                development_patients: rows.len(),
+            });
+        }
+    }
+    (parents, edges)
+}
+
+#[cfg(test)]
+fn sample_flat_binned(rows: &[&Vec<String>], fit: &FlatBinnedFit, state: &mut u64) -> Vec<String> {
+    let mut counts = vec![BTreeMap::new(); fit.parents.len()];
+    sample_flat_binned_checked(rows, fit, state, FlatSparsePolicy::Fail, &mut counts)
+        .expect("single-parent fitted forest has support")
+}
+
+fn sample_flat_binned_checked(
+    rows: &[&Vec<String>],
+    fit: &FlatBinnedFit,
+    state: &mut u64,
+    policy: FlatSparsePolicy,
+    counts: &mut [BTreeMap<usize, usize>],
+) -> Result<Vec<String>, Box<dyn Error>> {
+    let mut sample = Vec::with_capacity(fit.parents.len());
+    let mut sample_states = Vec::with_capacity(fit.parents.len());
+    for (column, parents) in fit.parents.iter().enumerate() {
+        let mut retained = parents.len();
+        let candidates: Vec<_> = loop {
+            let found: Vec<_> = fit
+                .states
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| {
+                    parents[..retained]
+                        .iter()
+                        .all(|parent| row[*parent] == sample_states[*parent])
+                })
+                .map(|(index, _)| index)
+                .collect();
+            if !found.is_empty() {
+                break found;
+            }
+            if policy == FlatSparsePolicy::Fail || retained == 0 {
+                return Err(format!(
+                    "unsupported generated binned parent combination at variable index {column}"
+                )
+                .into());
+            }
+            retained -= 1;
+        };
+        let dropped = parents.len() - retained;
+        if dropped > 0 {
+            *counts[column].entry(dropped).or_default() += 1;
+        }
+        let selected = candidates[flat_sample_index(state, candidates.len())];
+        sample.push(rows[selected][column].clone());
+        sample_states.push(fit.states[selected][column].clone());
+    }
+    Ok(sample)
+}
+
+fn flat_binned_report(
+    group: &str,
+    fit: &FlatBinnedFit,
+    variables: &[FlatVariable],
+    generated: &[Vec<String>],
+    reference: &[Vec<String>],
+) -> FlatBinnedModel {
+    let to_states = |rows: &[Vec<String>]| -> Vec<Vec<String>> {
+        rows.iter()
+            .map(|row| {
+                variables
+                    .iter()
+                    .enumerate()
+                    .map(|(i, variable)| flat_binned_state(&row[i], variable, &fit.cuts[i]))
+                    .collect()
+            })
+            .collect()
+    };
+    let generated_states = to_states(generated);
+    let reference_states = to_states(reference);
+    let selected_pairs = fit
+        .edges
+        .iter()
+        .map(|edge| {
+            let parent = variables
+                .iter()
+                .position(|v| v.column == edge.parent)
+                .expect("learned parent");
+            let child = variables
+                .iter()
+                .position(|v| v.column == edge.child)
+                .expect("learned child");
+            FlatJointMetric {
+                allocation: group.into(),
+                parent: edge.parent.clone(),
+                child: edge.child.clone(),
+                generated_patients: generated.len(),
+                holdout_patients: reference.len(),
+                total_variation_distance: flat_joint_tvd(
+                    &generated_states,
+                    &reference_states,
+                    parent,
+                    child,
+                ),
+            }
+        })
+        .collect();
+    let numeric_bins = variables
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.kind == "numeric")
+        .map(|(i, variable)| FlatNumericBins {
+            variable: variable.column.clone(),
+            upper_bounds: fit.cuts[i].clone(),
+        })
+        .collect();
+    FlatBinnedModel {
+        allocation: group.into(),
+        numeric_bins,
+        selected_pairs,
+    }
+}
+
+fn fit_flat_ordered_forest(
+    rows: &[&Vec<String>],
+    variables: &[FlatVariable],
+    group: &str,
+    include_numeric: bool,
+) -> (Vec<Vec<usize>>, Vec<FlatLearnedDependency>) {
+    let mut parents = vec![Vec::new(); variables.len()];
+    let mut learned = Vec::new();
+    if rows.is_empty() {
+        return (parents, learned);
+    }
+    let n = rows.len() as f64;
+    for child in 0..variables.len() {
+        if variables[child].kind != "categorical" && !include_numeric {
+            continue;
+        }
+        // Numeric cut points are learned from observed development values only.
+        // Ties remain together; missing and structural absence are raw states.
+        let mut numeric_values: Vec<f64> = if variables[child].kind == "numeric" {
+            rows.iter()
+                .filter(|row| {
+                    !variables[child]
+                        .structural_absence_values
+                        .contains(&row[child])
+                })
+                .filter_map(|row| row[child].parse::<f64>().ok())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        numeric_values.sort_by(f64::total_cmp);
+        let cuts: Vec<f64> = if numeric_values.is_empty() {
+            Vec::new()
+        } else {
+            (1..4)
+                .map(|i| numeric_values[(numeric_values.len() - 1) * i / 4])
+                .collect()
+        };
+        let child_states: Vec<(u8, String)> = rows
+            .iter()
+            .map(|row| {
+                let value = &row[child];
+                if variables[child].kind == "numeric"
+                    && !variables[child].structural_absence_values.contains(value)
+                {
+                    if let Ok(number) = value.parse::<f64>() {
+                        return (1, cuts.partition_point(|cut| number > *cut).to_string());
+                    }
+                }
+                (0, value.clone())
+            })
+            .collect();
+        let mut best = None;
+        let mut best_information = 0.0;
+        for parent in 0..child {
+            if variables[parent].kind != "categorical" {
+                continue;
+            }
+            let mut joint: BTreeMap<(&str, &(u8, String)), usize> = BTreeMap::new();
+            let mut parent_counts: BTreeMap<&str, usize> = BTreeMap::new();
+            let mut child_counts: BTreeMap<&(u8, String), usize> = BTreeMap::new();
+            for (row, c) in rows.iter().zip(&child_states) {
+                let p = row[parent].as_str();
+                *joint.entry((p, c)).or_default() += 1;
+                *parent_counts.entry(p).or_default() += 1;
+                *child_counts.entry(c).or_default() += 1;
+            }
+            let information: f64 = joint
+                .iter()
+                .map(|((p, c), count)| {
+                    let count = *count as f64;
+                    (count / n)
+                        * (count * n / (parent_counts[p] as f64 * child_counts[c] as f64)).ln()
+                })
+                .sum();
+            if information > best_information + 1e-12 {
+                best = Some(parent);
+                best_information = information;
+            }
+        }
+        if let Some(parent) = best {
+            parents[child].push(parent);
+            learned.push(FlatLearnedDependency {
+                allocation: group.into(),
+                parent: variables[parent].column.clone(),
+                child: variables[child].column.clone(),
+                mutual_information_nats: best_information,
+                conditioned_on: None,
+                joint_selection_gain_nats: None,
+                penalized_gain_nats: None,
+                development_patients: rows.len(),
+            });
+        }
+    }
+    (parents, learned)
+}
+
+fn sample_flat_conditionals(
+    rows: &[&Vec<String>],
+    parents: &[Vec<usize>],
+    state: &mut u64,
+    sparse_policy: FlatSparsePolicy,
+    backoff_counts: &mut [BTreeMap<usize, usize>],
+) -> Result<Vec<String>, Box<dyn Error>> {
+    let mut sample = Vec::with_capacity(parents.len());
+    for (column, parent) in parents.iter().enumerate() {
+        let mut retained = parent.len();
+        let candidates = loop {
+            let candidates: Vec<_> = rows
+                .iter()
+                .filter(|row| parent[..retained].iter().all(|p| row[*p] == sample[*p]))
+                .collect();
+            if !candidates.is_empty() {
+                break candidates;
+            }
+            if sparse_policy == FlatSparsePolicy::Fail || retained == 0 {
+                return Err(format!("unsupported generated parent combination at configured variable index {column}; no output published").into());
+            }
+            retained -= 1;
+        };
+        let dropped = parent.len() - retained;
+        if dropped > 0 {
+            *backoff_counts[column].entry(dropped).or_default() += 1;
+        }
+        let selected = candidates[flat_sample_index(state, candidates.len())];
+        sample.push(selected[column].clone());
+    }
+    Ok(sample)
+}
+
+fn flat_family_tvd(a: &[Vec<String>], b: &[Vec<String>], columns: &[usize]) -> Option<f64> {
+    if a.is_empty() || b.is_empty() {
+        return None;
+    }
+    let mut counts: BTreeMap<Vec<&str>, (usize, usize)> = BTreeMap::new();
+    for row in a {
+        counts
+            .entry(columns.iter().map(|i| row[*i].as_str()).collect())
+            .or_default()
+            .0 += 1;
+    }
+    for row in b {
+        counts
+            .entry(columns.iter().map(|i| row[*i].as_str()).collect())
+            .or_default()
+            .1 += 1;
+    }
+    Some(
+        0.5 * counts
+            .values()
+            .map(|(x, y)| (*x as f64 / a.len() as f64 - *y as f64 / b.len() as f64).abs())
+            .sum::<f64>(),
+    )
+}
+
+fn flat_conditional_numeric_metrics(
+    group: &str,
+    parent_name: &str,
+    generated: &[Vec<String>],
+    holdout: &[Vec<String>],
+    parent: usize,
+    child: usize,
+    variable: &FlatVariable,
+) -> Vec<FlatConditionalNumericMetric> {
+    let states: BTreeSet<_> = generated
+        .iter()
+        .chain(holdout)
+        .map(|row| row[parent].as_str())
+        .collect();
+    states
+        .into_iter()
+        .map(|state| {
+            let summarize = |rows: &[Vec<String>]| {
+                let selected: Vec<_> = rows.iter().filter(|row| row[parent] == state).collect();
+                let mut values: Vec<f64> = selected
+                    .iter()
+                    .filter_map(|row| {
+                        let value = row[child].as_str();
+                        if flat_is_missing(value, variable)
+                            || variable
+                                .structural_absence_values
+                                .iter()
+                                .any(|v| v == value)
+                        {
+                            None
+                        } else {
+                            Some(value.parse::<f64>().expect("validated numeric child"))
+                        }
+                    })
+                    .collect();
+                values.sort_by(f64::total_cmp);
+                let missing = selected
+                    .iter()
+                    .filter(|row| flat_is_missing(&row[child], variable))
+                    .count();
+                let absent = selected
+                    .iter()
+                    .filter(|row| variable.structural_absence_values.contains(&row[child]))
+                    .count();
+                (selected.len(), values, missing, absent)
+            };
+            let (
+                generated_patients,
+                generated_values,
+                generated_missing,
+                generated_structurally_absent,
+            ) = summarize(generated);
+            let (holdout_patients, holdout_values, holdout_missing, holdout_structurally_absent) =
+                summarize(holdout);
+            let quantile = |values: &[f64], p: f64| {
+                if values.is_empty() {
+                    return None;
+                }
+                let pos = p * (values.len() - 1) as f64;
+                let lo = pos.floor() as usize;
+                let hi = pos.ceil() as usize;
+                let weight = pos - lo as f64;
+                let value = values[lo] * (1.0 - weight) + values[hi] * weight;
+                value.is_finite().then_some(value)
+            };
+            let absolute_quantile_differences = [("q25", 0.25), ("median", 0.5), ("q75", 0.75)]
+                .into_iter()
+                .map(|(name, p)| {
+                    let difference = quantile(&generated_values, p)
+                        .zip(quantile(&holdout_values, p))
+                        .map(|(a, b)| (a - b).abs())
+                        .filter(|value| value.is_finite());
+                    (name.to_owned(), difference)
+                })
+                .collect();
+            FlatConditionalNumericMetric {
+                allocation: group.into(),
+                parent: parent_name.into(),
+                parent_value: state.into(),
+                child: variable.column.clone(),
+                generated_patients,
+                holdout_patients,
+                generated_observed: generated_values.len(),
+                holdout_observed: holdout_values.len(),
+                generated_missing,
+                holdout_missing,
+                generated_structurally_absent,
+                holdout_structurally_absent,
+                absolute_quantile_differences,
+            }
+        })
+        .collect()
+}
+
+fn flat_joint_tvd(
+    a: &[Vec<String>],
+    b: &[Vec<String>],
+    parent: usize,
+    child: usize,
+) -> Option<f64> {
+    if a.is_empty() || b.is_empty() {
+        return None;
+    }
+    let mut counts: BTreeMap<(&str, &str), (usize, usize)> = BTreeMap::new();
+    for row in a {
+        counts.entry((&row[parent], &row[child])).or_default().0 += 1;
+    }
+    for row in b {
+        counts.entry((&row[parent], &row[child])).or_default().1 += 1;
+    }
+    Some(
+        0.5 * counts
+            .values()
+            .map(|(x, y)| (*x as f64 / a.len() as f64 - *y as f64 / b.len() as f64).abs())
+            .sum::<f64>(),
+    )
 }
 
 fn summarize_flat_rows(
@@ -720,10 +3348,7 @@ fn summarize_flat_rows(
                         && !v.structural_absence_values.iter().any(|a| a == *x)
                 })
                 .collect();
-            let missing = rows
-                .iter()
-                .filter(|r| r[i].is_empty() || r[i] == "NA")
-                .count();
+            let missing = rows.iter().filter(|r| flat_is_missing(&r[i], v)).count();
             let structurally_absent = rows
                 .iter()
                 .filter(|r| v.structural_absence_values.contains(&r[i]))
@@ -845,8 +3470,7 @@ fn flat_bootstrap_intervals(
                     .iter()
                     .filter(|i| {
                         let v = &development[**i][index];
-                        (v.is_empty() || v == "NA")
-                            && !variable.structural_absence_values.contains(v)
+                        flat_is_missing(v, variable)
                     })
                     .count() as f64
                     / da as f64;
@@ -854,8 +3478,7 @@ fn flat_bootstrap_intervals(
                     .iter()
                     .filter(|i| {
                         let v = &holdout[**i][index];
-                        (v.is_empty() || v == "NA")
-                            && !variable.structural_absence_values.contains(v)
+                        flat_is_missing(v, variable)
                     })
                     .count() as f64
                     / db as f64;
@@ -1855,6 +4478,1811 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bounded_index_sampling_stays_in_range_and_replays() {
+        let mut first = 0x1234_5678_9abc_def0;
+        let mut replay = first;
+        let values: Vec<_> = (0..10_000)
+            .map(|_| flat_sample_index(&mut first, 7))
+            .collect();
+        let replayed: Vec<_> = (0..10_000)
+            .map(|_| flat_sample_index(&mut replay, 7))
+            .collect();
+        assert_eq!(values, replayed);
+        assert!(values.iter().all(|&index| index < 7));
+
+        let mut state = 0;
+        let before = state;
+        assert_eq!(flat_sample_index(&mut state, 1), 0);
+        assert_ne!(state, before);
+    }
+
+    #[test]
+    fn ordered_forest_learns_association_without_inventing_independent_edge() {
+        let rows: Vec<Vec<String>> = [
+            ("a", "x", "0"),
+            ("a", "x", "1"),
+            ("b", "y", "0"),
+            ("b", "y", "1"),
+        ]
+        .into_iter()
+        .map(|(a, b, c)| vec![a.into(), b.into(), c.into(), "10".into()])
+        .collect();
+        let refs: Vec<_> = rows.iter().collect();
+        let variables: Vec<FlatVariable> = serde_yaml::from_str("- {column: a, kind: categorical, allowed_values: [a, b]}\n- {column: b, kind: categorical, allowed_values: [x, y]}\n- {column: c, kind: categorical, allowed_values: ['0', '1']}\n- {column: number, kind: numeric}\n").unwrap();
+        let (parents, edges) = fit_flat_ordered_forest(&refs, &variables, "g", false);
+        assert_eq!(parents, vec![vec![], vec![0], vec![], vec![]]);
+        assert_eq!(edges.len(), 1);
+        assert_eq!(
+            (&edges[0].parent, &edges[0].child),
+            (&"a".to_owned(), &"b".to_owned())
+        );
+        assert!((edges[0].mutual_information_nats - std::f64::consts::LN_2).abs() < 1e-12);
+        let mut seed = 9;
+        let mut counts = vec![BTreeMap::new(); 4];
+        for _ in 0..50 {
+            let row = sample_flat_conditionals(
+                &refs,
+                &parents,
+                &mut seed,
+                FlatSparsePolicy::Fail,
+                &mut counts,
+            )
+            .unwrap();
+            assert!((row[0] == "a" && row[1] == "x") || (row[0] == "b" && row[1] == "y"));
+        }
+    }
+
+    #[test]
+    fn penalized_forest_rejects_high_cardinality_overfit_and_retains_signal() {
+        let variables: Vec<FlatVariable> = serde_yaml::from_str("- {column: unique, kind: categorical, allowed_values: [unused]}\n- {column: signal, kind: categorical, allowed_values: [a, b]}\n- {column: outcome, kind: categorical, allowed_values: [x, y]}\n").unwrap();
+        let rows: Vec<Vec<String>> = (0..200)
+            .map(|i| {
+                vec![
+                    format!("id{i}"),
+                    if i % 2 == 0 { "a".into() } else { "b".into() },
+                    if i % 2 == 0 { "x".into() } else { "y".into() },
+                ]
+            })
+            .collect();
+        let refs: Vec<_> = rows.iter().collect();
+        let (parents, edges) = fit_flat_penalized_forest(&refs, &variables, "g");
+        assert_eq!(parents, vec![vec![], vec![], vec![1]]);
+        assert_eq!(edges.len(), 1);
+        let gain = std::f64::consts::LN_2 - (200.0_f64.ln() / 400.0);
+        assert!((edges[0].mutual_information_nats - std::f64::consts::LN_2).abs() < 1e-12);
+        assert!((edges[0].penalized_gain_nats.unwrap() - gain).abs() < 1e-12);
+        let independent: Vec<Vec<String>> = (0..100)
+            .map(|i| {
+                vec![
+                    if i % 2 == 0 { "a".into() } else { "b".into() },
+                    if (i / 2) % 2 == 0 {
+                        "x".into()
+                    } else {
+                        "y".into()
+                    },
+                ]
+            })
+            .collect();
+        let independent_refs: Vec<_> = independent.iter().collect();
+        let (independent_parents, _) =
+            fit_flat_penalized_forest(&independent_refs, &variables[..2], "g");
+        assert_eq!(independent_parents, vec![vec![], vec![]]);
+    }
+
+    #[test]
+    fn binned_forest_learns_numeric_parent_and_samples_supported_bins() {
+        let variables: Vec<FlatVariable> = serde_yaml::from_str("- {column: first, kind: numeric, missing_policy: structural_tokens, structural_absence_values: ['-999']}\n- {column: second, kind: numeric}\n").unwrap();
+        let rows: Vec<Vec<String>> = (1..=8)
+            .map(|i| vec![i.to_string(), (i * 10).to_string()])
+            .collect();
+        let refs: Vec<_> = rows.iter().collect();
+        let fit = fit_flat_binned_forest(&refs, &variables, "g", false);
+        assert_eq!(fit.parents, vec![vec![], vec![0]]);
+        assert_eq!(fit.cuts[0], vec![2.0, 4.0, 6.0]);
+        assert_eq!(fit.edges.len(), 1);
+        assert_eq!(
+            flat_binned_state("-999", &variables[0], &fit.cuts[0]),
+            "raw:-999"
+        );
+        assert_eq!(
+            flat_binned_state("NA", &variables[0], &fit.cuts[0]),
+            "raw:NA"
+        );
+        assert_eq!(flat_binned_state("2", &variables[0], &fit.cuts[0]), "bin:0");
+        assert_eq!(
+            flat_binned_state("100", &variables[0], &fit.cuts[0]),
+            "bin:3"
+        );
+        let mut seed = 17;
+        for _ in 0..100 {
+            let sample = sample_flat_binned(&refs, &fit, &mut seed);
+            let parent = flat_binned_state(&sample[0], &variables[0], &fit.cuts[0]);
+            let child = flat_binned_state(&sample[1], &variables[1], &fit.cuts[1]);
+            assert!(fit
+                .states
+                .iter()
+                .any(|row| row[0] == parent && row[1] == child));
+        }
+        let report = flat_binned_report("g", &fit, &variables, &rows, &rows);
+        assert_eq!(report.selected_pairs[0].total_variation_distance, Some(0.0));
+        let categorical_variables: Vec<FlatVariable> = serde_yaml::from_str("- {column: first, kind: numeric}\n- {column: second, kind: categorical, allowed_values: [low, high]}\n").unwrap();
+        let categorical_rows: Vec<Vec<String>> = (1..=8)
+            .map(|i| {
+                vec![
+                    i.to_string(),
+                    if i <= 4 { "low".into() } else { "high".into() },
+                ]
+            })
+            .collect();
+        let categorical_refs: Vec<_> = categorical_rows.iter().collect();
+        let categorical_fit =
+            fit_flat_binned_forest(&categorical_refs, &categorical_variables, "g", false);
+        assert_eq!(categorical_fit.parents, vec![vec![], vec![0]]);
+        for _ in 0..100 {
+            let sample = sample_flat_binned(&categorical_refs, &categorical_fit, &mut seed);
+            let n: i32 = sample[0].parse().unwrap();
+            assert_eq!(sample[1], if n <= 4 { "low" } else { "high" });
+        }
+    }
+
+    #[test]
+    fn numeric_interpolation_uses_matching_training_neighbors_and_preserves_bins() {
+        let config: FlatCohortConfig = serde_yaml::from_str("schema_version: '1'\nallocation_column: site\nallocation_values: [g]\ngenerator: learned_binned_forest\nnumeric_interpolation: [number]\nthresholds: {max_missingness_rate_difference: 1.0, max_categorical_tvd: 1.0, max_numeric_quantile_difference: 100.0}\nvariables:\n  - {column: group, kind: categorical, allowed_values: [a, b]}\n  - {column: number, kind: numeric, missing_policy: structural_tokens, structural_absence_values: ['-999']}\n").unwrap();
+        let training: Vec<Vec<String>> = [
+            ("a", "1"),
+            ("a", "2"),
+            ("a", "3"),
+            ("a", "4"),
+            ("b", "50"),
+            ("b", "60"),
+            ("b", "70"),
+            ("b", "80"),
+            ("a", "NA"),
+            ("b", "-999"),
+        ]
+        .iter()
+        .map(|(a, b)| vec![(*a).into(), (*b).into()])
+        .collect();
+        let refs: Vec<_> = training.iter().collect();
+        let fit = fit_flat_binned_forest(&refs, &config.variables, "g", false);
+        assert_eq!(fit.parents[1], vec![0]);
+        let before: Vec<Vec<String>> = (0..100)
+            .map(|i| training[i % training.len()].clone())
+            .collect();
+        let mut generated = before.clone();
+        let mut replay = before.clone();
+        let report = apply_flat_numeric_interpolation(
+            &mut generated,
+            &refs,
+            &config.variables,
+            &config.numeric_interpolation,
+            &fit,
+            "g",
+            11,
+        );
+        let repeated = apply_flat_numeric_interpolation(
+            &mut replay,
+            &refs,
+            &config.variables,
+            &config.numeric_interpolation,
+            &fit,
+            "g",
+            11,
+        );
+        assert_eq!(generated, replay);
+        assert_eq!(
+            serde_yaml::to_string(&report).unwrap(),
+            serde_yaml::to_string(&repeated).unwrap()
+        );
+        assert_eq!(report[0].observed_candidates, 80);
+        assert!(report[0].changed > 0);
+        assert_eq!(report[0].changed + report[0].unchanged, 80);
+        for (original, altered) in before.iter().zip(&generated) {
+            assert_eq!(original[0], altered[0]);
+            assert_eq!(
+                flat_binned_state(&original[1], &config.variables[1], &fit.cuts[1]),
+                flat_binned_state(&altered[1], &config.variables[1], &fit.cuts[1])
+            );
+            if original[1] == "NA" || original[1] == "-999" {
+                assert_eq!(original, altered);
+                continue;
+            }
+            if original != altered {
+                let value: f64 = altered[1].parse().unwrap();
+                if original[0] == "a" {
+                    assert!((1.0..=4.0).contains(&value));
+                } else {
+                    assert!((50.0..=80.0).contains(&value));
+                }
+                assert!(![1.0, 2.0, 3.0, 4.0, 50.0, 60.0, 70.0, 80.0].contains(&value));
+            }
+        }
+        let single = [vec!["a".into(), "1".into()]];
+        let single_refs: Vec<_> = single.iter().collect();
+        let single_fit = fit_flat_binned_forest(&single_refs, &config.variables, "g", false);
+        let mut single_sample = single.to_vec();
+        let single_report = apply_flat_numeric_interpolation(
+            &mut single_sample,
+            &single_refs,
+            &config.variables,
+            &config.numeric_interpolation,
+            &single_fit,
+            "g",
+            11,
+        );
+        assert_eq!(single_report[0].unchanged, 1);
+        assert_eq!(single_sample, single);
+    }
+
+    #[test]
+    fn numeric_smoothing_preserves_states_bounds_and_replays() {
+        let config: FlatCohortConfig = serde_yaml::from_str("schema_version: '1'\nallocation_column: site\nallocation_values: [g]\nnumeric_smoothing: [{variable: number, bandwidth: 0.5, minimum: 0.0, maximum: 5.0}]\nthresholds: {max_missingness_rate_difference: 1.0, max_categorical_tvd: 1.0, max_numeric_quantile_difference: 10.0}\nvariables:\n  - {column: number, kind: numeric, missing_policy: structural_tokens, structural_absence_values: ['-999']}\n").unwrap();
+        let training: Vec<Vec<String>> = ["1", "2", "3", "4", "NA", "-999"]
+            .iter()
+            .map(|s| vec![(*s).into()])
+            .collect();
+        let refs: Vec<_> = training.iter().collect();
+        let fit = fit_flat_binned_forest(&refs, &config.variables, "g", false);
+        let mut sample: Vec<Vec<String>> = (0..60)
+            .map(|i| training[i % training.len()].clone())
+            .collect();
+        let mut replay = sample.clone();
+        let before = sample.clone();
+        let report =
+            apply_flat_numeric_smoothing(&mut sample, &refs, &config, Some(&fit), "g", 11).unwrap();
+        let repeated =
+            apply_flat_numeric_smoothing(&mut replay, &refs, &config, Some(&fit), "g", 11).unwrap();
+        assert_eq!(sample, replay);
+        assert_eq!(
+            serde_yaml::to_string(&report).unwrap(),
+            serde_yaml::to_string(&repeated).unwrap()
+        );
+        assert_eq!(report[0].observed_candidates, 40);
+        assert!(report[0].changed > 0);
+        assert_eq!(report[0].changed + report[0].unchanged, 40);
+        for (original, altered) in before.iter().zip(&sample) {
+            assert_eq!(
+                flat_binned_state(&original[0], &config.variables[0], &fit.cuts[0]),
+                flat_binned_state(&altered[0], &config.variables[0], &fit.cuts[0])
+            );
+            if let Ok(value) = altered[0].parse::<f64>() {
+                if altered[0] != "-999" {
+                    assert!((0.0..=5.0).contains(&value));
+                    if original != altered {
+                        let before_value: f64 = original[0].parse().unwrap();
+                        assert!((value - before_value).abs() <= 0.5);
+                        assert!(![1.0, 2.0, 3.0, 4.0].contains(&value));
+                    }
+                }
+            }
+            if original[0] == "NA" || original[0] == "-999" {
+                assert_eq!(original, altered);
+            }
+        }
+        let outside = [vec!["6".to_owned()]];
+        assert!(
+            apply_flat_numeric_smoothing(&mut sample, &[&outside[0]], &config, None, "g", 11)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn interaction_dag_learns_xor_but_not_independent_states() {
+        let variables: Vec<FlatVariable> = ["a", "b", "outcome"]
+            .iter()
+            .map(|name| FlatVariable {
+                column: (*name).into(),
+                kind: "categorical".into(),
+                missing_policy: "missing".into(),
+                structural_absence_values: vec![],
+                allowed_values: vec!["0".into(), "1".into()],
+            })
+            .collect();
+        let mut xor = Vec::new();
+        let mut independent = Vec::new();
+        for _ in 0..100 {
+            for a in 0..2 {
+                for b in 0..2 {
+                    xor.push(vec![a.to_string(), b.to_string(), (a ^ b).to_string()]);
+                    for c in 0..2 {
+                        independent.push(vec![a.to_string(), b.to_string(), c.to_string()]);
+                    }
+                }
+            }
+        }
+        let refs: Vec<_> = xor.iter().collect();
+        let greedy =
+            fit_flat_binned_selected(&refs, &variables, "g", FlatGenerator::LearnedBinnedDag);
+        assert!(greedy.parents[2].is_empty());
+        let fit =
+            fit_flat_binned_selected(&refs, &variables, "g", FlatGenerator::InteractionBinnedDag);
+        assert_eq!(fit.parents[2], vec![0, 1]);
+        assert_eq!(
+            fit.edges
+                .iter()
+                .filter(|e| e.child == "outcome" && e.joint_selection_gain_nats.is_some())
+                .count(),
+            2
+        );
+        let mut state = 41;
+        let mut counts = vec![BTreeMap::new(); 3];
+        for _ in 0..200 {
+            let row = sample_flat_binned_checked(
+                &refs,
+                &fit,
+                &mut state,
+                FlatSparsePolicy::Fail,
+                &mut counts,
+            )
+            .unwrap();
+            assert_eq!(row[2], if row[0] == row[1] { "0" } else { "1" });
+        }
+        let independent_refs: Vec<_> = independent.iter().collect();
+        let empty = fit_flat_binned_selected(
+            &independent_refs,
+            &variables,
+            "g",
+            FlatGenerator::InteractionBinnedDag,
+        );
+        assert!(empty.parents[2].is_empty());
+    }
+
+    #[test]
+    fn binned_dag_learns_incremental_information_and_handles_sparse_states() {
+        let variables: Vec<FlatVariable> = ["a", "b", "outcome"]
+            .iter()
+            .map(|name| FlatVariable {
+                column: (*name).into(),
+                kind: "categorical".into(),
+                missing_policy: "missing".into(),
+                structural_absence_values: vec![],
+                allowed_values: vec!["0".into(), "1".into()],
+            })
+            .collect();
+        let mut rows = Vec::new();
+        for _ in 0..100 {
+            for a in 0..2 {
+                for b in 0..2 {
+                    rows.push(vec![a.to_string(), b.to_string(), (a | b).to_string()]);
+                }
+            }
+        }
+        let refs: Vec<_> = rows.iter().collect();
+        let fit = fit_flat_binned_selected(&refs, &variables, "g", FlatGenerator::LearnedBinnedDag);
+        assert_eq!(fit.parents[2].len(), 2);
+        assert_eq!(
+            fit.edges
+                .iter()
+                .filter(|edge| edge.child == "outcome" && edge.conditioned_on.is_some())
+                .count(),
+            1
+        );
+        let mut state = 9;
+        let mut counts = vec![BTreeMap::new(); 3];
+        for _ in 0..200 {
+            let sample = sample_flat_binned_checked(
+                &refs,
+                &fit,
+                &mut state,
+                FlatSparsePolicy::Fail,
+                &mut counts,
+            )
+            .unwrap();
+            assert_eq!(
+                sample[2],
+                if sample[0] == "1" || sample[1] == "1" {
+                    "1"
+                } else {
+                    "0"
+                }
+            );
+        }
+        // Force a training support hole while leaving both parent values individually sampleable.
+        let sparse = [
+            vec!["0".into(), "0".into(), "0".into()],
+            vec!["1".into(), "1".into(), "1".into()],
+        ];
+        let sparse_refs: Vec<_> = sparse.iter().collect();
+        let sparse_fit = FlatBinnedFit {
+            cuts: vec![vec![]; 3],
+            states: sparse
+                .iter()
+                .map(|r| r.iter().map(|v| format!("raw:{v}")).collect())
+                .collect(),
+            parents: vec![vec![], vec![], vec![0, 1]],
+            edges: vec![],
+        };
+        let mut failures = 0;
+        let mut backoffs = vec![BTreeMap::new(); 3];
+        for seed in 0..100 {
+            let mut fail_seed = seed;
+            let result = sample_flat_binned_checked(
+                &sparse_refs,
+                &sparse_fit,
+                &mut fail_seed,
+                FlatSparsePolicy::Fail,
+                &mut vec![BTreeMap::new(); 3],
+            );
+            let mut backoff_seed = seed;
+            let backoff = sample_flat_binned_checked(
+                &sparse_refs,
+                &sparse_fit,
+                &mut backoff_seed,
+                FlatSparsePolicy::DropLastParent,
+                &mut backoffs,
+            )
+            .unwrap();
+            if result.is_err() {
+                failures += 1;
+                assert_eq!(backoff[0], backoff[2]);
+            }
+        }
+        assert!(failures > 0);
+        assert_eq!(backoffs[2].get(&1), Some(&failures));
+        let stratified = FlatFittedStratifiedForest {
+            groups: BTreeMap::from([(
+                "sparse".into(),
+                FlatFittedBinnedForest {
+                    training: &sparse,
+                    variables: &variables,
+                    group: "sparse".into(),
+                    fit: sparse_fit,
+                },
+            )]),
+        };
+        let allocation = BTreeMap::from([("sparse".into(), 200)]);
+        let report = stratified
+            .sample_with_policy(41, &allocation, FlatSparsePolicy::DropLastParent)
+            .unwrap();
+        assert_eq!(report["sparse"].rows.len(), 200);
+        assert!(report["sparse"].sparse_backoffs[0].dropped_parent_counts[&1] > 0);
+        let error = stratified
+            .sample_with_policy(41, &allocation, FlatSparsePolicy::Fail)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("sampling group sparse failed"));
+    }
+
+    #[test]
+    fn interpolation_with_sparse_backoff_reports_both_and_preserves_draws() {
+        let variables: Vec<FlatVariable> = serde_yaml::from_str("- {column: a, kind: categorical, allowed_values: ['0', '1']}\n- {column: b, kind: categorical, allowed_values: ['0', '1']}\n- {column: c, kind: categorical, allowed_values: ['0', '1']}\n- {column: value, kind: numeric}\n").unwrap();
+        let training = [
+            vec!["0".into(), "0".into(), "0".into(), "1".into()],
+            vec!["1".into(), "1".into(), "1".into(), "2".into()],
+        ];
+        let states = training
+            .iter()
+            .map(|row| {
+                vec![
+                    format!("raw:{}", row[0]),
+                    format!("raw:{}", row[1]),
+                    format!("raw:{}", row[2]),
+                    "bin:0".into(),
+                ]
+            })
+            .collect();
+        let fit = FlatBinnedFit {
+            cuts: vec![vec![]; 4],
+            states,
+            parents: vec![vec![], vec![], vec![0, 1], vec![]],
+            edges: vec![],
+        };
+        let model = FlatFittedBinnedForest {
+            training: &training,
+            variables: &variables,
+            group: "g".into(),
+            fit,
+        };
+        let columns = vec!["value".into()];
+        let original = model
+            .sample_with_policy(41, 200, FlatSparsePolicy::DropLastParent)
+            .unwrap();
+        let interpolated = model
+            .sample_interpolated_with_policy(41, 200, &columns, FlatSparsePolicy::DropLastParent)
+            .unwrap();
+        let replay = model
+            .sample_interpolated_with_policy(41, 200, &columns, FlatSparsePolicy::DropLastParent)
+            .unwrap();
+        assert_eq!(interpolated.rows, replay.rows);
+        assert_eq!(
+            original.sparse_backoffs[0].dropped_parent_counts,
+            interpolated.sparse_backoffs[0].dropped_parent_counts
+        );
+        assert!(interpolated.sparse_backoffs[0].dropped_parent_counts[&1] > 0);
+        assert!(interpolated.interpolation[0].changed > 0);
+        assert!(original
+            .rows
+            .iter()
+            .zip(&interpolated.rows)
+            .all(|(a, b)| a[..3] == b[..3]));
+        assert!(model
+            .sample_interpolated_with_policy(41, 200, &columns, FlatSparsePolicy::Fail)
+            .is_err());
+        let stratified = FlatFittedStratifiedForest {
+            groups: BTreeMap::from([("g".into(), model)]),
+        };
+        let allocation = BTreeMap::from([("g".into(), 200)]);
+        let grouped = stratified
+            .sample_interpolated_with_policy(
+                41,
+                &allocation,
+                &columns,
+                FlatSparsePolicy::DropLastParent,
+            )
+            .unwrap();
+        assert_eq!(grouped["g"].rows, interpolated.rows);
+        assert_eq!(
+            grouped["g"].sparse_backoffs[0].dropped_parent_counts,
+            interpolated.sparse_backoffs[0].dropped_parent_counts
+        );
+        assert!(stratified
+            .sample_interpolated_with_policy(41, &allocation, &columns, FlatSparsePolicy::Fail)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("sampling group g failed"));
+    }
+
+    #[test]
+    fn utility_task_runs_in_inner_validation_and_rejects_invalid_declarations() {
+        let path = std::env::temp_dir().join(format!("janus-utility-{}.csv", std::process::id()));
+        let mut csv = String::from("no,site,x,y\n");
+        for i in 0..40 {
+            csv.push_str(&format!(
+                "p{i},g,{},{}\n",
+                if i % 2 == 0 { "a" } else { "b" },
+                if i % 3 == 0 { "yes" } else { "no" }
+            ));
+        }
+        std::fs::write(&path, csv).unwrap();
+        let config: FlatCohortConfig = serde_yaml::from_str("schema_version: '1'\nallocation_column: site\nallocation_values: [g]\ndevelopment_validation_proportion: 0.25\nbootstrap_replicates: 100\nthresholds: {max_missingness_rate_difference: 1.0, max_categorical_tvd: 1.0, max_numeric_quantile_difference: 1000.0}\nvariables:\n  - {column: x, kind: categorical, allowed_values: [a, b]}\n  - {column: y, kind: categorical, allowed_values: ['yes', 'no']}\nutility_tasks:\n  - {name: prediction, predictor: x, target: y, positive_values: ['yes'], negative_values: ['no'], alpha: 1.0, predictor_available_before_target: true}\n").unwrap();
+        let mut config = config;
+        config.joint_families.push(vec!["x".into(), "y".into()]);
+        let first = describe_flat_csv(&path, &config).unwrap();
+        let second = describe_flat_csv(&path, &config).unwrap();
+        let family = &first.development_validation[0].joint_families[0];
+        assert_eq!(family.generated_patients, family.validation_patients);
+        assert!(family.total_variation_distance.is_some());
+        assert_eq!(
+            serde_yaml::to_string(family).unwrap(),
+            serde_yaml::to_string(&second.development_validation[0].joint_families[0]).unwrap()
+        );
+        let mut duplicate = config.clone();
+        duplicate.joint_families.push(vec!["y".into(), "x".into()]);
+        assert!(describe_flat_csv(&path, &duplicate).is_err());
+        duplicate = config.clone();
+        duplicate.joint_families[0] = vec!["x".into(), "x".into()];
+        assert!(describe_flat_csv(&path, &duplicate).is_err());
+        duplicate.joint_families[0] = vec!["x".into(), "unknown".into()];
+        assert!(describe_flat_csv(&path, &duplicate).is_err());
+        let report = &first.development_validation[0].utility[0];
+        assert!(report.real_training.brier_score.is_some());
+        assert_eq!(
+            serde_yaml::to_string(report).unwrap(),
+            serde_yaml::to_string(&second.development_validation[0].utility[0]).unwrap()
+        );
+        let mut invalid = config.clone();
+        invalid.utility_tasks[0]
+            .additional_predictors
+            .push("x".into());
+        assert!(describe_flat_csv(&path, &invalid).is_err());
+        invalid = config.clone();
+        invalid.utility_tasks[0]
+            .additional_predictors
+            .push("y".into());
+        assert!(describe_flat_csv(&path, &invalid).is_err());
+        invalid = config.clone();
+        invalid.utility_tasks[0]
+            .additional_predictors
+            .push("unknown".into());
+        assert!(describe_flat_csv(&path, &invalid).is_err());
+        invalid = config.clone();
+        invalid.utility_tasks[0].predictor_available_before_target = false;
+        assert!(describe_flat_csv(&path, &invalid).is_err());
+        invalid = config.clone();
+        invalid.utility_tasks[0].negative_values.push("yes".into());
+        assert!(describe_flat_csv(&path, &invalid).is_err());
+        invalid = config.clone();
+        invalid.development_validation_proportion = None;
+        assert!(describe_flat_csv(&path, &invalid).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn utility_rejects_missing_target_labels_and_counts_missing_outcomes() {
+        let path =
+            std::env::temp_dir().join(format!("janus-utility-missing-{}.csv", std::process::id()));
+        let mut csv = String::from("no,site,x,y\n");
+        for i in 0..100 {
+            let target = match i % 4 {
+                0 => "NA",
+                1 => "",
+                2 => "yes",
+                _ => "no",
+            };
+            csv.push_str(&format!("p{i},g,a,{target}\n"));
+        }
+        std::fs::write(&path, csv).unwrap();
+        let config: FlatCohortConfig = serde_yaml::from_str("schema_version: '1'\nallocation_column: site\nallocation_values: [g]\ndevelopment_validation_proportion: 0.25\nbootstrap_replicates: 100\nthresholds: {max_missingness_rate_difference: 1.0, max_categorical_tvd: 1.0, max_numeric_quantile_difference: 1000.0}\nvariables:\n  - {column: x, kind: categorical, allowed_values: [a]}\n  - {column: y, kind: categorical, allowed_values: ['yes', 'no', 'NA']}\nutility_tasks:\n  - {name: prediction, predictor: x, target: y, positive_values: ['yes'], negative_values: ['no'], alpha: 1.0, predictor_available_before_target: true}\n").unwrap();
+        for positive in [false, true] {
+            let mut invalid = config.clone();
+            let labels = if positive {
+                &mut invalid.utility_tasks[0].positive_values
+            } else {
+                &mut invalid.utility_tasks[0].negative_values
+            };
+            labels.push("NA".into());
+            assert!(
+                describe_flat_csv(&path, &invalid).is_err(),
+                "missing target must not be a utility label"
+            );
+        }
+        let mut invalid = config.clone();
+        invalid.variables[1].allowed_values.push(String::new());
+        invalid.utility_tasks[0].negative_values.push(String::new());
+        assert!(describe_flat_csv(&path, &invalid).is_err());
+        let mut invalid_structural = config.clone();
+        invalid_structural.variables[1].missing_policy = "structural_tokens".into();
+        invalid_structural.variables[1]
+            .structural_absence_values
+            .push("NA".into());
+        invalid_structural.utility_tasks[0]
+            .negative_values
+            .push("NA".into());
+        assert!(describe_flat_csv(&path, &invalid_structural).is_err());
+        let report = describe_flat_csv(&path, &config).unwrap();
+        let validation = &report.development_validation[0];
+        let utility = &validation.utility[0];
+        assert!(utility.real_training.training_unlabeled > 0);
+        assert!(utility.validation_unlabeled > 0);
+        assert_eq!(
+            utility.validation_unlabeled,
+            validation.validation.variables[1].missing
+        );
+        assert_eq!(
+            utility.synthetic_training.training_unlabeled,
+            validation.generated.variables[1].missing
+        );
+        assert_eq!(
+            utility.real_training.training_labeled + utility.real_training.training_unlabeled,
+            validation.training_patients
+        );
+        assert_eq!(
+            utility.real_training.validation_labeled + utility.validation_unlabeled,
+            validation.validation_patients
+        );
+        assert_eq!(
+            utility.synthetic_training.validation_labeled,
+            utility.real_training.validation_labeled
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn multivariable_utility_detects_lost_xor_interaction() {
+        let variables: Vec<FlatVariable> = ["a", "b", "outcome"]
+            .iter()
+            .map(|name| FlatVariable {
+                column: (*name).into(),
+                kind: "categorical".into(),
+                missing_policy: "missing".into(),
+                structural_absence_values: vec![],
+                allowed_values: vec!["0".into(), "1".into()],
+            })
+            .collect();
+        let mut training = Vec::new();
+        let mut validation = Vec::new();
+        for _ in 0..100 {
+            for a in 0..2 {
+                for b in 0..2 {
+                    training.push(vec![a.to_string(), b.to_string(), (a ^ b).to_string()]);
+                }
+            }
+        }
+        for a in 0..2 {
+            for b in 0..2 {
+                validation.push(vec![a.to_string(), b.to_string(), (a ^ b).to_string()]);
+            }
+        }
+        let task = FlatUtilityTask {
+            name: "xor".into(),
+            predictor: "a".into(),
+            additional_predictors: vec!["b".into()],
+            target: "outcome".into(),
+            positive_values: vec!["1".into()],
+            negative_values: vec!["0".into()],
+            alpha: 1.0,
+            predictor_available_before_target: true,
+        };
+        let interaction = FlatFittedBinnedForest::fit_interaction_dag(&training, &variables, "g")
+            .unwrap()
+            .sample(41, 400)
+            .unwrap();
+        let greedy = FlatFittedBinnedForest::fit_dag(&training, &variables, "g")
+            .unwrap()
+            .sample(41, 400)
+            .unwrap();
+        let interaction_refs: Vec<_> = interaction.iter().collect();
+        let greedy_refs: Vec<_> = greedy.iter().collect();
+        let good = flat_utility_score(&interaction_refs, &validation, &task, &[0, 1], 2);
+        let bad = flat_utility_score(&greedy_refs, &validation, &task, &[0, 1], 2);
+        assert_eq!(good.validation_labeled, 4);
+        assert!(good.brier_score.unwrap() < 0.01);
+        assert!(bad.brier_score.unwrap() > 0.1);
+        let single_state = [training[0].clone()];
+        let single_refs: Vec<_> = single_state.iter().collect();
+        let score = flat_utility_score(&single_refs, &validation, &task, &[0, 1], 2);
+        assert_eq!(score.unseen_predictor, 3);
+    }
+
+    #[test]
+    fn utility_scores_smoothed_predictions_and_unseen_states() {
+        let task = FlatUtilityTask {
+            name: "test".into(),
+            predictor: "x".into(),
+            additional_predictors: vec![],
+            target: "y".into(),
+            positive_values: vec!["yes".into()],
+            negative_values: vec!["no".into()],
+            alpha: 1.0,
+            predictor_available_before_target: true,
+        };
+        let training = [
+            vec!["a".into(), "yes".into()],
+            vec!["a".into(), "no".into()],
+            vec!["b".into(), "yes".into()],
+            vec!["b".into(), "missing".into()],
+        ];
+        let refs: Vec<_> = training.iter().collect();
+        let validation = vec![
+            vec!["a".into(), "yes".into()],
+            vec!["unseen".into(), "no".into()],
+            vec!["a".into(), "missing".into()],
+        ];
+        let score = flat_utility_score(&refs, &validation, &task, &[0], 1);
+        assert_eq!(
+            (
+                score.training_labeled,
+                score.training_unlabeled,
+                score.validation_labeled,
+                score.unseen_predictor
+            ),
+            (3, 1, 2, 1)
+        );
+        assert!((score.brier_score.unwrap() - (0.25 + 0.36) / 2.0).abs() < 1e-12);
+        assert!(flat_utility_score(&[], &validation, &task, &[0], 1)
+            .brier_score
+            .is_none());
+        assert!(flat_utility_score(&refs, &[], &task, &[0], 1)
+            .brier_score
+            .is_none());
+    }
+
+    #[test]
+    fn numeric_associations_handle_ties_missing_and_constant_values() {
+        let variables: Vec<FlatVariable> = serde_yaml::from_str("- {column: a, kind: numeric, missing_policy: structural_tokens, structural_absence_values: ['-999']}\n- {column: b, kind: numeric}\n").unwrap();
+        let rows: Vec<Vec<String>> = [
+            ("1", "10"),
+            ("1", "10"),
+            ("2", "20"),
+            ("3", "30"),
+            ("-999", "40"),
+            ("NA", "50"),
+            ("4", "NA"),
+        ]
+        .iter()
+        .map(|(a, b)| vec![(*a).into(), (*b).into()])
+        .collect();
+        let (n, correlation) = flat_spearman(&rows, &variables, 0, 1);
+        assert_eq!(n, 4);
+        assert!((correlation.unwrap() - 1.0).abs() < 1e-12);
+        let constant: Vec<Vec<String>> = [("1", "3"), ("1", "2"), ("1", "1")]
+            .iter()
+            .map(|(a, b)| vec![(*a).into(), (*b).into()])
+            .collect();
+        assert_eq!(flat_spearman(&constant, &variables, 0, 1), (3, None));
+        let reverse: Vec<Vec<String>> = [("1", "3"), ("2", "2"), ("3", "1")]
+            .iter()
+            .map(|(a, b)| vec![(*a).into(), (*b).into()])
+            .collect();
+        assert!((flat_spearman(&reverse, &variables, 0, 1).1.unwrap() + 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn binned_forest_uses_development_only_in_outer_and_inner_fits() {
+        let dir = std::env::temp_dir().join(format!("janus-binned-forest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fixture.csv");
+        let mut ids: Vec<_> = (0..40).map(|i| format!("p{i}")).collect();
+        ids.sort_by_key(|id| (flat_hash(41, id), id.clone()));
+        let make_csv = |change_holdout: bool| {
+            let mut csv = String::from("no,site,a,b\n");
+            for (i, id) in ids.iter().enumerate() {
+                let a = if i >= 32 && change_holdout {
+                    500
+                } else {
+                    (i % 8) + 1
+                };
+                let b = if i >= 32 && change_holdout {
+                    900
+                } else {
+                    a * 10
+                };
+                csv.push_str(&format!("{id},g,{a},{b}\n"));
+            }
+            csv
+        };
+        let config: FlatCohortConfig = serde_yaml::from_str("schema_version: '1'\nallocation_column: site\nallocation_values: [g]\ngenerator: learned_binned_forest\nnumeric_associations: [{parent: a, child: b}]\nsplit_seed: 41\ndevelopment_proportion: 0.8\ndevelopment_validation_proportion: 0.25\nbootstrap_replicates: 100\nthresholds: {max_missingness_rate_difference: 1.0, max_categorical_tvd: 1.0, max_numeric_quantile_difference: 1000.0}\nvariables:\n  - {column: a, kind: numeric}\n  - {column: b, kind: numeric}\n").unwrap();
+        std::fs::write(&path, make_csv(false)).unwrap();
+        let first = describe_flat_csv(&path, &config).unwrap();
+        let mut interpolation_config = config.clone();
+        interpolation_config.numeric_interpolation = vec!["b".into()];
+        let interpolated = describe_flat_csv(&path, &interpolation_config).unwrap();
+        assert!(interpolated.numeric_interpolation[0].changed > 0);
+        assert!(interpolated.development_validation[0].numeric_interpolation[0].changed > 0);
+        let mut invalid_interpolation = interpolation_config.clone();
+        invalid_interpolation.generator = FlatGenerator::IndependentMarginals;
+        assert!(describe_flat_csv(&path, &invalid_interpolation).is_err());
+        invalid_interpolation = interpolation_config.clone();
+        invalid_interpolation.numeric_interpolation.push("b".into());
+        assert!(describe_flat_csv(&path, &invalid_interpolation).is_err());
+        let mut smoothed_config = config.clone();
+        smoothed_config
+            .numeric_smoothing
+            .push(FlatNumericSmoothing {
+                variable: "b".into(),
+                bandwidth: 0.5,
+                minimum: 0.0,
+                maximum: 100.0,
+            });
+        let smoothed = describe_flat_csv(&path, &smoothed_config).unwrap();
+        assert!(smoothed.numeric_smoothing[0].changed > 0);
+        assert!(smoothed.development_validation[0].numeric_smoothing[0].changed > 0);
+        let mut invalid_smoothing = smoothed_config.clone();
+        invalid_smoothing.numeric_smoothing[0].bandwidth = 0.0;
+        assert!(describe_flat_csv(&path, &invalid_smoothing).is_err());
+        assert_eq!(first.learned_dependencies.len(), 1);
+        assert_eq!(first.binned_models[0].selected_pairs.len(), 1);
+        assert!(first.development_validation[0].binned_model.is_some());
+        let mut regularized = config.clone();
+        regularized.generator = FlatGenerator::RegularizedBinnedForest;
+        let regularized_report = describe_flat_csv(&path, &regularized).unwrap();
+        assert_eq!(regularized_report.learned_dependencies.len(), 1);
+        assert!(
+            regularized_report.learned_dependencies[0]
+                .penalized_gain_nats
+                .unwrap()
+                > 0.0
+        );
+        assert_eq!(regularized_report.binned_models[0].selected_pairs.len(), 1);
+        assert!(regularized_report.development_validation[0]
+            .binned_model
+            .is_some());
+        let mut dag = config.clone();
+        dag.generator = FlatGenerator::LearnedBinnedDag;
+        dag.sparse_policy = FlatSparsePolicy::DropLastParent;
+        let dag_first = describe_flat_csv(&path, &dag).unwrap();
+        let association = &first.development_validation[0].numeric_associations[0];
+        assert_eq!(association.validation_complete_pairs, 8);
+        assert!((association.validation_spearman.unwrap() - 1.0).abs() < 1e-12);
+        let mut invalid = config.clone();
+        invalid.numeric_associations.push(FlatDependency {
+            parent: "b".into(),
+            child: "a".into(),
+        });
+        assert!(describe_flat_csv(&path, &invalid).is_err());
+        let mut missing_validation = config.clone();
+        missing_validation.development_validation_proportion = None;
+        assert!(describe_flat_csv(&path, &missing_validation).is_err());
+        std::fs::write(&path, make_csv(true)).unwrap();
+        let changed = describe_flat_csv(&path, &config).unwrap();
+        let dag_changed = describe_flat_csv(&path, &dag).unwrap();
+        assert_eq!(
+            serde_yaml::to_string(&dag_first.generated).unwrap(),
+            serde_yaml::to_string(&dag_changed.generated).unwrap()
+        );
+        assert_eq!(
+            serde_yaml::to_string(&dag_first.development_validation).unwrap(),
+            serde_yaml::to_string(&dag_changed.development_validation).unwrap()
+        );
+        let interpolated_changed = describe_flat_csv(&path, &interpolation_config).unwrap();
+        assert_eq!(
+            serde_yaml::to_string(&interpolated.generated).unwrap(),
+            serde_yaml::to_string(&interpolated_changed.generated).unwrap()
+        );
+        assert_eq!(
+            serde_yaml::to_string(&interpolated.development_validation).unwrap(),
+            serde_yaml::to_string(&interpolated_changed.development_validation).unwrap()
+        );
+        let smoothed_changed = describe_flat_csv(&path, &smoothed_config).unwrap();
+        assert_eq!(
+            serde_yaml::to_string(&smoothed.generated).unwrap(),
+            serde_yaml::to_string(&smoothed_changed.generated).unwrap()
+        );
+        assert_eq!(
+            serde_yaml::to_string(&smoothed.development_validation).unwrap(),
+            serde_yaml::to_string(&smoothed_changed.development_validation).unwrap()
+        );
+        let regularized_changed = describe_flat_csv(&path, &regularized).unwrap();
+        assert_eq!(
+            serde_yaml::to_string(&regularized_report.learned_dependencies).unwrap(),
+            serde_yaml::to_string(&regularized_changed.learned_dependencies).unwrap()
+        );
+        assert_eq!(
+            serde_yaml::to_string(&regularized_report.development_validation).unwrap(),
+            serde_yaml::to_string(&regularized_changed.development_validation).unwrap()
+        );
+        assert_eq!(
+            serde_yaml::to_string(&first.development_validation).unwrap(),
+            serde_yaml::to_string(&changed.development_validation).unwrap()
+        );
+        assert_eq!(
+            serde_yaml::to_string(&first.learned_dependencies).unwrap(),
+            serde_yaml::to_string(&changed.learned_dependencies).unwrap()
+        );
+        assert_eq!(
+            serde_yaml::to_string(&first.generated).unwrap(),
+            serde_yaml::to_string(&changed.generated).unwrap()
+        );
+        assert_ne!(
+            serde_yaml::to_string(&first.binned_models).unwrap(),
+            serde_yaml::to_string(&changed.binned_models).unwrap()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mixed_forest_learns_numeric_distribution_and_preserves_absence() {
+        let variables: Vec<FlatVariable> = serde_yaml::from_str("- {column: group, kind: categorical, allowed_values: [a, b]}\n- {column: value, kind: numeric, structural_absence_values: ['-999']}\n").unwrap();
+        let rows: Vec<Vec<String>> = [
+            ("a", "1"),
+            ("a", "2"),
+            ("a", "-999"),
+            ("b", "8"),
+            ("b", "9"),
+            ("b", "NA"),
+        ]
+        .iter()
+        .map(|(a, b)| vec![(*a).into(), (*b).into()])
+        .collect();
+        let refs: Vec<_> = rows.iter().collect();
+        let (parents, edges) = fit_flat_ordered_forest(&refs, &variables, "g", true);
+        assert_eq!(parents, vec![vec![], vec![0]]);
+        assert_eq!(edges.len(), 1);
+        let mut seed = 4;
+        let mut backoffs = vec![BTreeMap::new(); 2];
+        for _ in 0..100 {
+            let sample = sample_flat_conditionals(
+                &refs,
+                &parents,
+                &mut seed,
+                FlatSparsePolicy::Fail,
+                &mut backoffs,
+            )
+            .unwrap();
+            assert!(rows.contains(&sample));
+        }
+        let metrics =
+            flat_conditional_numeric_metrics("g", "group", &rows, &rows, 0, 1, &variables[1]);
+        let a = metrics.iter().find(|m| m.parent_value == "a").unwrap();
+        assert_eq!(
+            (
+                a.generated_observed,
+                a.generated_missing,
+                a.generated_structurally_absent
+            ),
+            (2, 0, 1)
+        );
+        let b = metrics.iter().find(|m| m.parent_value == "b").unwrap();
+        assert_eq!(
+            (
+                b.generated_observed,
+                b.generated_missing,
+                b.generated_structurally_absent
+            ),
+            (2, 1, 0)
+        );
+    }
+
+    #[test]
+    fn ordered_forest_fits_development_only_and_reports_heldout_pair() {
+        let dir = std::env::temp_dir().join(format!("janus-flat-forest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fixture.csv");
+        let mut ids: Vec<_> = (0..8).map(|i| format!("p{i}")).collect();
+        ids.sort_by_key(|id| (flat_hash(41, id), id.clone()));
+        let make_input = |change_holdout: bool| {
+            let mut out = String::from("no,site,a,b\n");
+            for (i, id) in ids.iter().enumerate() {
+                let values = if i >= 4 && change_holdout {
+                    "a,y"
+                } else if i % 2 == 0 {
+                    "a,x"
+                } else {
+                    "b,y"
+                };
+                out.push_str(&format!("{id},g,{values}\n"));
+            }
+            out
+        };
+        let config: FlatCohortConfig = serde_yaml::from_str("schema_version: '1'\nallocation_column: site\nallocation_values: [g]\ngenerator: learned_categorical_forest\nsplit_seed: 41\ndevelopment_proportion: 0.5\nbootstrap_replicates: 100\nthresholds: {max_missingness_rate_difference: 1.0, max_categorical_tvd: 1.0, max_numeric_quantile_difference: 1.0}\nvariables:\n  - {column: a, kind: categorical, allowed_values: [a, b]}\n  - {column: b, kind: categorical, allowed_values: [x, y]}\n").unwrap();
+        std::fs::write(&path, make_input(false)).unwrap();
+        let first = describe_flat_csv(&path, &config).unwrap();
+        assert_eq!(first.learned_dependencies.len(), 1);
+        assert_eq!(first.joint_generated_vs_holdout.len(), 1);
+        assert_eq!(first.learned_dependencies[0].development_patients, 4);
+        std::fs::write(&path, make_input(true)).unwrap();
+        let changed = describe_flat_csv(&path, &config).unwrap();
+        assert_eq!(
+            serde_yaml::to_string(&first.learned_dependencies).unwrap(),
+            serde_yaml::to_string(&changed.learned_dependencies).unwrap()
+        );
+        assert_eq!(
+            serde_yaml::to_string(&first.generated).unwrap(),
+            serde_yaml::to_string(&changed.generated).unwrap()
+        );
+        assert_ne!(
+            serde_yaml::to_string(&first.joint_generated_vs_holdout).unwrap(),
+            serde_yaml::to_string(&changed.joint_generated_vs_holdout).unwrap()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn exact_match_diagnostics_count_rows_and_respect_raw_states() {
+        let training = [vec!["x".into(), "NA".into()], vec!["y".into(), "1".into()]];
+        let refs: Vec<_> = training.iter().collect();
+        let validation = vec![vec!["x".into(), "NA".into()], vec!["x".into(), "".into()]];
+        let generated = vec![
+            vec!["x".into(), "NA".into()],
+            vec!["x".into(), "NA".into()],
+            vec!["x".into(), "".into()],
+            vec!["y".into(), "2".into()],
+        ];
+        let result = flat_exact_matches(&refs, &validation, &generated);
+        assert_eq!(
+            (
+                result.generated_matching_training,
+                result.generated_matching_validation,
+                result.validation_matching_training,
+                result.duplicate_generated_rows
+            ),
+            (2, 3, 1, 1)
+        );
+        assert_eq!(
+            (
+                result.training_patients,
+                result.validation_patients,
+                result.generated_patients
+            ),
+            (2, 2, 4)
+        );
+        let serialized = serde_yaml::to_string(&result).unwrap();
+        assert!(!serialized.contains("NA"));
+        let empty = flat_exact_matches(&[], &[], &[]);
+        assert_eq!(
+            (
+                empty.generated_patients,
+                empty.generated_matching_training,
+                empty.duplicate_generated_rows
+            ),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn development_validation_is_nested_and_fitted_only_on_inner_training() {
+        let dir =
+            std::env::temp_dir().join(format!("janus-nested-validation-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fixture.csv");
+        let mut ids: Vec<_> = (0..40).map(|i| format!("p{i}")).collect();
+        ids.sort_by_key(|id| (flat_hash(41, id), id.clone()));
+        let outer: HashSet<_> = ids.iter().take(32).cloned().collect();
+        let mut inner: Vec<_> = outer.iter().cloned().collect();
+        inner.sort_by_key(|id| (flat_hash(41 ^ 0x7661_6c69_6461_7465, id), id.clone()));
+        let validation: HashSet<_> = inner.iter().take(8).cloned().collect();
+        let make_csv = |change_outer: bool, change_inner: bool| {
+            let mut csv = String::from("no,site,a,b\n");
+            for (i, id) in ids.iter().enumerate() {
+                let a = if i % 2 == 0 { "a" } else { "b" };
+                let b = if (change_outer && !outer.contains(id))
+                    || (change_inner && validation.contains(id))
+                {
+                    "z"
+                } else if a == "a" {
+                    "x"
+                } else {
+                    "y"
+                };
+                csv.push_str(&format!("{id},g,{a},{b}\n"));
+            }
+            csv
+        };
+        let config: FlatCohortConfig = serde_yaml::from_str("schema_version: '1'\nallocation_column: site\nallocation_values: [g]\ngenerator: learned_categorical_forest\ndependencies: [{parent: a, child: b}]\nsplit_seed: 41\ndevelopment_proportion: 0.8\ndevelopment_validation_proportion: 0.25\nbootstrap_replicates: 100\nthresholds: {max_missingness_rate_difference: 1.0, max_categorical_tvd: 1.0, max_numeric_quantile_difference: 1.0}\nvariables:\n  - {column: a, kind: categorical, allowed_values: [a, b]}\n  - {column: b, kind: categorical, allowed_values: [x, y, z]}\n").unwrap();
+        std::fs::write(&path, make_csv(false, false)).unwrap();
+        let first = describe_flat_csv(&path, &config).unwrap();
+        let nested = &first.development_validation[0];
+        assert_eq!(
+            (nested.training_patients, nested.validation_patients),
+            (24, 8)
+        );
+        assert_eq!(nested.categorical_pairs.len(), 1);
+        std::fs::write(&path, make_csv(true, false)).unwrap();
+        let changed_outer = describe_flat_csv(&path, &config).unwrap();
+        assert_eq!(
+            serde_yaml::to_string(&first.development_validation).unwrap(),
+            serde_yaml::to_string(&changed_outer.development_validation).unwrap()
+        );
+        std::fs::write(&path, make_csv(false, true)).unwrap();
+        let changed_inner = describe_flat_csv(&path, &config).unwrap();
+        let changed = &changed_inner.development_validation[0];
+        assert_eq!(
+            serde_yaml::to_string(&nested.learned_dependencies).unwrap(),
+            serde_yaml::to_string(&changed.learned_dependencies).unwrap()
+        );
+        assert_eq!(
+            serde_yaml::to_string(&nested.generated).unwrap(),
+            serde_yaml::to_string(&changed.generated).unwrap()
+        );
+        assert_ne!(
+            serde_yaml::to_string(&nested.categorical_pairs).unwrap(),
+            serde_yaml::to_string(&changed.categorical_pairs).unwrap()
+        );
+        for generator in [
+            FlatGenerator::RowBootstrap,
+            FlatGenerator::IndependentMarginals,
+            FlatGenerator::ConditionalCategorical,
+            FlatGenerator::LearnedMixedForest,
+        ] {
+            let mut candidate = config.clone();
+            candidate.generator = generator;
+            candidate.exact_match_diagnostics = true;
+            let compared = describe_flat_csv(&path, &candidate).unwrap();
+            let result = &compared.development_validation[0];
+            assert_eq!(
+                (result.training_patients, result.validation_patients),
+                (24, 8)
+            );
+            assert_eq!(
+                serde_yaml::to_string(&result.validation).unwrap(),
+                serde_yaml::to_string(&changed.validation).unwrap()
+            );
+            assert_eq!(result.categorical_pairs.len(), 1);
+            let matches = result.exact_matches.as_ref().unwrap();
+            assert_eq!(matches.generated_patients, 8);
+            if generator == FlatGenerator::RowBootstrap {
+                assert_eq!(
+                    matches.generated_matching_training,
+                    matches.generated_patients
+                );
+            }
+        }
+        let mut alternate_split = config.clone();
+        alternate_split.development_validation_seed = Some(7);
+        let alternate = describe_flat_csv(&path, &alternate_split).unwrap();
+        assert_eq!(
+            serde_yaml::to_string(&changed_inner.partitions).unwrap(),
+            serde_yaml::to_string(&alternate.partitions).unwrap()
+        );
+        assert_eq!(
+            serde_yaml::to_string(&changed_inner.generated).unwrap(),
+            serde_yaml::to_string(&alternate.generated).unwrap()
+        );
+        assert_eq!(alternate.development_validation[0].split_seed, 7);
+        assert_ne!(
+            serde_yaml::to_string(&changed.validation).unwrap(),
+            serde_yaml::to_string(&alternate.development_validation[0].validation).unwrap()
+        );
+        let mut alternate_draw = config.clone();
+        alternate_draw.generator_seed = Some(99);
+        let redrawn = describe_flat_csv(&path, &alternate_draw).unwrap();
+        assert_eq!(
+            serde_yaml::to_string(&changed.validation).unwrap(),
+            serde_yaml::to_string(&redrawn.development_validation[0].validation).unwrap()
+        );
+        assert_eq!(
+            serde_yaml::to_string(&changed.learned_dependencies).unwrap(),
+            serde_yaml::to_string(&redrawn.development_validation[0].learned_dependencies).unwrap()
+        );
+        let mut invalid = config.clone();
+        invalid.development_validation_proportion = Some(1.0);
+        assert!(describe_flat_csv(&path, &invalid).is_err());
+        invalid.development_validation_proportion = None;
+        invalid.development_validation_seed = Some(7);
+        assert!(describe_flat_csv(&path, &invalid).is_err());
+        invalid.development_validation_seed = None;
+        invalid.exact_match_diagnostics = true;
+        assert!(describe_flat_csv(&path, &invalid).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mixed_forest_fits_only_development_and_reports_numeric_relationship() {
+        let dir = std::env::temp_dir().join(format!("janus-flat-mixed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fixture.csv");
+        let mut ids: Vec<_> = (0..12).map(|i| format!("p{i}")).collect();
+        ids.sort_by_key(|id| (flat_hash(41, id), id.clone()));
+        let make_input = |change_holdout: bool| {
+            let mut out = String::from("no,site,a,value\n");
+            for (i, id) in ids.iter().enumerate() {
+                let value = if i >= 6 && change_holdout {
+                    "50"
+                } else if i % 2 == 0 {
+                    "1"
+                } else {
+                    "9"
+                };
+                out.push_str(&format!(
+                    "{id},g,{},{}\n",
+                    if i % 2 == 0 { "a" } else { "b" },
+                    value
+                ));
+            }
+            out
+        };
+        let config: FlatCohortConfig = serde_yaml::from_str("schema_version: '1'\nallocation_column: site\nallocation_values: [g]\ngenerator: learned_mixed_forest\nsplit_seed: 41\ndevelopment_proportion: 0.5\nbootstrap_replicates: 100\nthresholds: {max_missingness_rate_difference: 1.0, max_categorical_tvd: 1.0, max_numeric_quantile_difference: 100.0}\nvariables:\n  - {column: a, kind: categorical, allowed_values: [a, b]}\n  - {column: value, kind: numeric}\n").unwrap();
+        std::fs::write(&path, make_input(false)).unwrap();
+        let first = describe_flat_csv(&path, &config).unwrap();
+        assert_eq!(first.learned_dependencies.len(), 1);
+        assert_eq!(first.conditional_numeric_generated_vs_holdout.len(), 2);
+        std::fs::write(&path, make_input(true)).unwrap();
+        let changed = describe_flat_csv(&path, &config).unwrap();
+        assert_eq!(
+            serde_yaml::to_string(&first.learned_dependencies).unwrap(),
+            serde_yaml::to_string(&changed.learned_dependencies).unwrap()
+        );
+        assert_eq!(
+            serde_yaml::to_string(&first.generated).unwrap(),
+            serde_yaml::to_string(&changed.generated).unwrap()
+        );
+        assert_ne!(
+            serde_yaml::to_string(&first.conditional_numeric_generated_vs_holdout).unwrap(),
+            serde_yaml::to_string(&changed.conditional_numeric_generated_vs_holdout).unwrap()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn flat_numeric_absence_tokens_work_end_to_end() {
+        let dir =
+            std::env::temp_dir().join(format!("janus-numeric-absence-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fixture.csv");
+        let mut ids: Vec<_> = (0..16).map(|i| format!("p{i}")).collect();
+        ids.sort_by_key(|id| (flat_hash(41, id), id.clone()));
+        let mut csv = String::from("no,site,parent,value\n");
+        for (i, id) in ids.iter().enumerate() {
+            let value = ["1", "NONE", "-999", "NA"][i % 4];
+            csv.push_str(&format!(
+                "{id},g,{},{value}\n",
+                if i % 2 == 0 { "a" } else { "b" }
+            ));
+        }
+        std::fs::write(&path, csv).unwrap();
+        let config: FlatCohortConfig = serde_yaml::from_str("schema_version: '1'\nallocation_column: site\nallocation_values: [g]\ngenerator: conditional_empirical\ndependencies: [{parent: parent, child: value}]\nsplit_seed: 41\ndevelopment_proportion: 0.5\nbootstrap_replicates: 100\nthresholds: {max_missingness_rate_difference: 1.0, max_categorical_tvd: 1.0, max_numeric_quantile_difference: 100.0}\nvariables:\n  - {column: parent, kind: categorical, allowed_values: [a, b]}\n  - {column: value, kind: numeric, missing_policy: structural_tokens, structural_absence_values: [NONE, '-999']}\n").unwrap();
+        let report = describe_flat_csv(&path, &config).unwrap();
+        let value = &report.groups[0].variables[1];
+        assert_eq!(
+            (value.observed, value.missing, value.structurally_absent),
+            (4, 4, 8)
+        );
+        for metric in &report.conditional_numeric_generated_vs_holdout {
+            assert_eq!(
+                metric.holdout_observed
+                    + metric.holdout_missing
+                    + metric.holdout_structurally_absent,
+                metric.holdout_patients
+            );
+            assert_eq!(
+                metric.generated_observed
+                    + metric.generated_missing
+                    + metric.generated_structurally_absent,
+                metric.generated_patients
+            );
+        }
+        let mut learned_config = config.clone();
+        learned_config.generator = FlatGenerator::LearnedMixedForest;
+        learned_config.development_validation_proportion = Some(0.5);
+        let learned = describe_flat_csv(&path, &learned_config).unwrap();
+        assert_eq!(learned.learned_dependencies.len(), 1);
+        assert_eq!(learned.conditional_numeric_generated_vs_holdout.len(), 2);
+        assert!(!learned.development_validation[0].numeric_pairs.is_empty());
+        for metric in &learned.development_validation[0].numeric_pairs {
+            assert_eq!(
+                metric.holdout_observed
+                    + metric.holdout_missing
+                    + metric.holdout_structurally_absent,
+                metric.holdout_patients
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn conditional_numeric_quantiles_handle_missing_and_unshared_parent_states() {
+        let first = vec!["x".to_owned(), "2".to_owned()];
+        let second = vec!["y".to_owned(), "NA".to_owned()];
+        let development = vec![&first, &second];
+        let mut seed = 19;
+        let mut backoffs = vec![BTreeMap::new(); 2];
+        for _ in 0..64 {
+            let sample = sample_flat_conditionals(
+                &development,
+                &[vec![], vec![0]],
+                &mut seed,
+                FlatSparsePolicy::Fail,
+                &mut backoffs,
+            )
+            .unwrap();
+            assert!(sample == first || sample == second);
+        }
+        let generated = vec![
+            vec!["x".into(), "2".into()],
+            vec!["x".into(), "4".into()],
+            vec!["x".into(), "NA".into()],
+            vec!["y".into(), "1".into()],
+        ];
+        let holdout = vec![
+            vec!["x".into(), "4".into()],
+            vec!["x".into(), "8".into()],
+            vec!["z".into(), "".into()],
+        ];
+        let variable: FlatVariable =
+            serde_yaml::from_str("column: child\nkind: numeric\n").unwrap();
+        let metrics =
+            flat_conditional_numeric_metrics("g", "parent", &generated, &holdout, 0, 1, &variable);
+        let x = metrics.iter().find(|m| m.parent_value == "x").unwrap();
+        assert_eq!(
+            (
+                x.generated_patients,
+                x.generated_observed,
+                x.generated_missing
+            ),
+            (3, 2, 1)
+        );
+        assert_eq!(
+            (x.holdout_patients, x.holdout_observed, x.holdout_missing),
+            (2, 2, 0)
+        );
+        assert_eq!(x.absolute_quantile_differences["median"], Some(3.0));
+        assert!(metrics
+            .iter()
+            .find(|m| m.parent_value == "y")
+            .unwrap()
+            .absolute_quantile_differences["median"]
+            .is_none());
+        assert_eq!(
+            metrics
+                .iter()
+                .find(|m| m.parent_value == "z")
+                .unwrap()
+                .holdout_missing,
+            1
+        );
+    }
+
+    #[test]
+    fn conditional_numeric_child_is_generated_and_evaluated() {
+        let dir =
+            std::env::temp_dir().join(format!("janus-flat-numeric-parent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fixture.csv");
+        std::fs::write(&path, "no,arm,a,b\na,LD,x,1\nb,LD,y,NA\nc,LD,x,2\nd,LD,y,3\ne,NoLD,x,1\nf,NoLD,y,NA\ng,NoLD,x,2\nh,NoLD,y,3\n").unwrap();
+        let config: FlatCohortConfig = serde_yaml::from_str("schema_version: '1'\nallocation_column: arm\nallocation_values: [LD, NoLD]\ngenerator: conditional_empirical\ndependencies: [{parent: a, child: b}]\ndevelopment_proportion: 0.5\nbootstrap_replicates: 100\nthresholds: {max_missingness_rate_difference: 1.0, max_categorical_tvd: 1.0, max_numeric_quantile_difference: 10.0}\nvariables:\n  - {column: a, kind: categorical, allowed_values: [x, y]}\n  - {column: b, kind: numeric}\n").unwrap();
+        let report = describe_flat_csv(&path, &config).unwrap();
+        assert!(report.joint_generated_vs_holdout.is_empty());
+        assert!(!report.conditional_numeric_generated_vs_holdout.is_empty());
+        for metric in &report.conditional_numeric_generated_vs_holdout {
+            assert_eq!(
+                metric.generated_observed + metric.generated_missing,
+                metric.generated_patients
+            );
+            assert_eq!(
+                metric.holdout_observed + metric.holdout_missing,
+                metric.holdout_patients
+            );
+        }
+        assert_eq!(
+            serde_yaml::to_string(&report).unwrap(),
+            serde_yaml::to_string(&describe_flat_csv(&path, &config).unwrap()).unwrap()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn flat_generation_supports_explicit_row_key_and_nonbinary_groups() {
+        let dir = std::env::temp_dir().join(format!("janus-flat-general-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fixture.csv");
+        std::fs::write(&path, "record_key,site,value\na,north,x\nb,north,y\nc,south,x\nd,south,y\ne,west,x\nf,west,y\n").unwrap();
+        let mut config: FlatCohortConfig = serde_yaml::from_str("schema_version: '1'\nrow_key_column: record_key\nallocation_column: site\nallocation_values: [north, south, west]\ngenerator: independent_marginals\ndevelopment_proportion: 0.5\nbootstrap_replicates: 100\nthresholds: {max_missingness_rate_difference: 1.0, max_categorical_tvd: 1.0, max_numeric_quantile_difference: 1.0}\nvariables:\n  - {column: value, kind: categorical, allowed_values: [x, y]}\n").unwrap();
+        let report = describe_flat_csv(&path, &config).unwrap();
+        assert_eq!(report.total_patients, 6);
+        assert_eq!(report.groups.len(), 3);
+        assert!(report.split.groups.values().all(|counts| *counts == (1, 1)));
+        assert_eq!(report.generated.len(), 3);
+        assert!(!serde_yaml::to_string(&report)
+            .unwrap()
+            .contains("record_key"));
+        config.variables[0].column = "record_key".into();
+        assert!(describe_flat_csv(&path, &config).is_err());
+        config.variables[0].column = "value".into();
+        std::fs::write(&path, "record_key,site,value\na,north,x\nb,north,y\n").unwrap();
+        config.allocation_values = vec!["north".into()];
+        assert_eq!(describe_flat_csv(&path, &config).unwrap().groups.len(), 1);
+        std::fs::write(&path, "record_key,site,value\na,north,x\na,north,y\n").unwrap();
+        assert!(describe_flat_csv(&path, &config).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn generator_seed_changes_samples_without_changing_split_or_fit_population() {
+        let dir = std::env::temp_dir().join(format!("janus-flat-seeds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fixture.csv");
+        let mut source = String::from("no,arm,value\n");
+        for group in ["LD", "NoLD"] {
+            for i in 0..40 {
+                source.push_str(&format!(
+                    "{group}{i},{group},{}\n",
+                    if i % 2 == 0 { "x" } else { "y" }
+                ));
+            }
+        }
+        std::fs::write(&path, source).unwrap();
+        let mut config: FlatCohortConfig = serde_yaml::from_str("schema_version: '1'\nallocation_column: arm\nallocation_values: [LD, NoLD]\ngenerator: independent_marginals\nsplit_seed: 41\ngenerator_seed: 1\ndevelopment_proportion: 0.5\nbootstrap_replicates: 100\nthresholds: {max_missingness_rate_difference: 1.0, max_categorical_tvd: 1.0, max_numeric_quantile_difference: 1.0}\nvariables:\n  - {column: value, kind: categorical, allowed_values: [x, y]}\n").unwrap();
+        let first = describe_flat_csv(&path, &config).unwrap();
+        config.generator_seed = Some(2);
+        let second = describe_flat_csv(&path, &config).unwrap();
+        assert_eq!(
+            serde_yaml::to_string(&first.split).unwrap(),
+            serde_yaml::to_string(&second.split).unwrap()
+        );
+        assert_eq!(
+            serde_yaml::to_string(&first.partitions).unwrap(),
+            serde_yaml::to_string(&second.partitions).unwrap()
+        );
+        assert_ne!(
+            serde_yaml::to_string(&first.generated).unwrap(),
+            serde_yaml::to_string(&second.generated).unwrap()
+        );
+        assert_eq!(
+            (
+                first.benchmark.generator_seed,
+                second.benchmark.generator_seed
+            ),
+            (1, 2)
+        );
+        config.generator_seed = None;
+        let default_seed = describe_flat_csv(&path, &config).unwrap();
+        config.generator_seed = Some(config.split_seed);
+        let explicit_seed = describe_flat_csv(&path, &config).unwrap();
+        assert_eq!(
+            serde_yaml::to_string(&default_seed.generated).unwrap(),
+            serde_yaml::to_string(&explicit_seed.generated).unwrap()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn conditional_model_preserves_learned_pair_and_missing_states() {
+        let first = vec!["x".to_owned(), "NA".to_owned(), "a".to_owned()];
+        let second = vec!["y".to_owned(), "yes".to_owned(), "b".to_owned()];
+        let rows = vec![&first, &second];
+        let mut seed = 42;
+        let samples: Vec<_> = (0..200)
+            .map(|_| {
+                sample_flat_conditionals(
+                    &rows,
+                    &[vec![], vec![0], vec![]],
+                    &mut seed,
+                    FlatSparsePolicy::Fail,
+                    &mut vec![BTreeMap::new(); 3],
+                )
+                .unwrap()
+            })
+            .collect();
+        assert!(samples
+            .iter()
+            .all(|row| (row[0] == "x" && row[1] == "NA") || (row[0] == "y" && row[1] == "yes")));
+        assert!(samples.iter().any(|row| row != &first && row != &second));
+        let holdout = vec![first.clone(), second.clone()];
+        assert_eq!(flat_joint_tvd(&holdout, &holdout, 0, 1), Some(0.0));
+        assert_eq!(flat_joint_tvd(&holdout, &[], 0, 1), None);
+        let swapped = vec![
+            vec!["x".into(), "yes".into()],
+            vec!["y".into(), "NA".into()],
+        ];
+        assert_eq!(flat_joint_tvd(&holdout, &swapped, 0, 1), Some(1.0));
+    }
+
+    #[test]
+    fn conditional_model_rejects_unsupported_multi_parent_combinations() {
+        let first = vec!["a".to_owned(), "x".to_owned(), "one".to_owned()];
+        let second = vec!["b".to_owned(), "y".to_owned(), "two".to_owned()];
+        let rows = vec![&first, &second];
+        let mut rejected = false;
+        for seed in 0..100 {
+            let mut state = seed;
+            match sample_flat_conditionals(
+                &rows,
+                &[vec![], vec![], vec![0, 1]],
+                &mut state,
+                FlatSparsePolicy::Fail,
+                &mut vec![BTreeMap::new(); 3],
+            ) {
+                Ok(row) => assert!(row == first || row == second),
+                Err(error) => {
+                    assert!(error
+                        .to_string()
+                        .contains("unsupported generated parent combination"));
+                    rejected = true;
+                }
+            }
+        }
+        assert!(rejected);
+    }
+
+    #[test]
+    fn opt_in_backoff_drops_last_parent_and_counts_fallbacks() {
+        let first = vec!["a".to_owned(), "x".to_owned(), "one".to_owned()];
+        let second = vec!["b".to_owned(), "y".to_owned(), "two".to_owned()];
+        let rows = vec![&first, &second];
+        let mut counts = vec![BTreeMap::new(); 3];
+        for seed in 0..100 {
+            let mut state = seed;
+            let row = sample_flat_conditionals(
+                &rows,
+                &[vec![], vec![], vec![0, 1]],
+                &mut state,
+                FlatSparsePolicy::DropLastParent,
+                &mut counts,
+            )
+            .unwrap();
+            assert!((row[0] == "a" && row[2] == "one") || (row[0] == "b" && row[2] == "two"));
+        }
+        assert!(counts[2].get(&1).copied().unwrap_or(0) > 0);
+        assert!(counts[0].is_empty() && counts[1].is_empty());
+    }
+
+    #[test]
+    fn sparse_backoff_is_reported_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("janus-flat-backoff-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fixture.csv");
+        let first = vec!["a".to_owned(), "x".to_owned(), "one".to_owned()];
+        let second = vec!["b".to_owned(), "y".to_owned(), "two".to_owned()];
+        let rows = vec![&first, &second];
+        let mut source = String::from("no,arm,a,b,c\n");
+        for group in ["LD", "NoLD"] {
+            let ids: Vec<_> = (0..4).map(|i| format!("{group}{i}")).collect();
+            let mut sorted = ids.clone();
+            sorted.sort_by_key(|id| (flat_hash(41, id), id.clone()));
+            for (i, id) in sorted.iter().enumerate() {
+                let row = if i == 1 { "b,y,two" } else { "a,x,one" };
+                source.push_str(&format!("{id},{group},{row}\n"));
+            }
+        }
+        std::fs::write(&path, source).unwrap();
+        let seed = (0..100)
+            .find(|seed| {
+                let mut state = *seed ^ flat_hash(*seed, "LD");
+                let mut counts = vec![BTreeMap::new(); 3];
+                for _ in 0..2 {
+                    sample_flat_conditionals(
+                        &rows,
+                        &[vec![], vec![], vec![0, 1]],
+                        &mut state,
+                        FlatSparsePolicy::DropLastParent,
+                        &mut counts,
+                    )
+                    .unwrap();
+                }
+                !counts[2].is_empty()
+            })
+            .unwrap();
+        let mut config: FlatCohortConfig = serde_yaml::from_str("schema_version: '1'\nallocation_column: arm\nallocation_values: [LD, NoLD]\ngenerator: conditional_categorical\nsparse_policy: drop_last_parent\ndependencies: [{parent: a, child: c}, {parent: b, child: c}]\nsplit_seed: 41\ndevelopment_proportion: 0.5\nbootstrap_replicates: 100\nthresholds: {max_missingness_rate_difference: 1.0, max_categorical_tvd: 1.0, max_numeric_quantile_difference: 1.0}\nvariables:\n  - {column: a, kind: categorical, allowed_values: [a, b]}\n  - {column: b, kind: categorical, allowed_values: [x, y]}\n  - {column: c, kind: categorical, allowed_values: [one, two]}\n").unwrap();
+        config.generator_seed = Some(seed);
+        let report = describe_flat_csv(&path, &config).unwrap();
+        let fallback = report
+            .sparse_backoffs
+            .iter()
+            .find(|r| r.allocation == "LD" && r.child == "c")
+            .unwrap();
+        assert!(fallback.dropped_parent_counts[&1] > 0);
+        assert_eq!(report.family_generated_vs_holdout.len(), 2);
+        assert_eq!(
+            report.benchmark.sparse_policy,
+            FlatSparsePolicy::DropLastParent
+        );
+        assert_eq!(
+            serde_yaml::to_string(&report).unwrap(),
+            serde_yaml::to_string(&describe_flat_csv(&path, &config).unwrap()).unwrap()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn family_distance_detects_higher_order_difference_with_matching_pairs() {
+        let convert = |rows: &[(&str, &str, &str)]| {
+            rows.iter()
+                .map(|(a, b, c)| vec![a.to_string(), b.to_string(), c.to_string()])
+                .collect::<Vec<_>>()
+        };
+        let even = convert(&[
+            ("0", "0", "0"),
+            ("0", "1", "1"),
+            ("1", "0", "1"),
+            ("1", "1", "0"),
+        ]);
+        let odd = convert(&[
+            ("0", "0", "1"),
+            ("0", "1", "0"),
+            ("1", "0", "0"),
+            ("1", "1", "1"),
+        ]);
+        assert_eq!(flat_joint_tvd(&even, &odd, 0, 2), Some(0.0));
+        assert_eq!(flat_joint_tvd(&even, &odd, 1, 2), Some(0.0));
+        assert_eq!(flat_family_tvd(&even, &odd, &[0, 1, 2]), Some(1.0));
+        assert_eq!(flat_family_tvd(&even, &[], &[0, 1, 2]), None);
+    }
+
+    #[test]
+    fn multiple_parents_are_accepted_but_duplicate_edges_are_rejected() {
+        let dir = std::env::temp_dir().join(format!("janus-flat-parents-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fixture.csv");
+        std::fs::write(
+            &path,
+            "no,arm,a,b,c\na,LD,x,y,z\nb,LD,x,y,z\nc,NoLD,x,y,z\nd,NoLD,x,y,z\n",
+        )
+        .unwrap();
+        let mut config: FlatCohortConfig = serde_yaml::from_str("schema_version: '1'\nallocation_column: arm\nallocation_values: [LD, NoLD]\ngenerator: conditional_categorical\ndependencies: [{parent: a, child: c}, {parent: b, child: c}]\ndevelopment_proportion: 0.5\nbootstrap_replicates: 100\nthresholds: {max_missingness_rate_difference: 1.0, max_categorical_tvd: 1.0, max_numeric_quantile_difference: 1.0}\nvariables:\n  - {column: a, kind: categorical, allowed_values: [x]}\n  - {column: b, kind: categorical, allowed_values: [y]}\n  - {column: c, kind: categorical, allowed_values: [z]}\n").unwrap();
+        let report = describe_flat_csv(&path, &config).unwrap();
+        assert_eq!(report.joint_generated_vs_holdout.len(), 4);
+        assert_eq!(report.family_generated_vs_holdout.len(), 2);
+        assert!(report.sparse_backoffs.is_empty());
+        config.dependencies.push(config.dependencies[0].clone());
+        assert!(describe_flat_csv(&path, &config).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn conditional_configuration_reports_joint_holdout_and_rejects_invalid_graph() {
+        let dir =
+            std::env::temp_dir().join(format!("janus-flat-conditional-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fixture.csv");
+        std::fs::write(&path, "no,arm,a,b\na,LD,x,NA\nb,LD,y,yes\nc,LD,x,NA\nd,LD,y,yes\ne,NoLD,x,NA\nf,NoLD,y,yes\ng,NoLD,x,NA\nh,NoLD,y,yes\n").unwrap();
+        let mut config: FlatCohortConfig = serde_yaml::from_str("schema_version: '1'\nallocation_column: arm\nallocation_values: [LD, NoLD]\ngenerator: conditional_categorical\ndependencies: [{parent: a, child: b}]\ndevelopment_proportion: 0.5\nbootstrap_replicates: 100\nthresholds: {max_missingness_rate_difference: 1.0, max_categorical_tvd: 1.0, max_numeric_quantile_difference: 1.0}\nvariables:\n  - {column: a, kind: categorical, allowed_values: [x, y]}\n  - {column: b, kind: categorical, allowed_values: [yes]}\n").unwrap();
+        let report = describe_flat_csv(&path, &config).unwrap();
+        assert_eq!(report.joint_generated_vs_holdout.len(), 2);
+        assert!(report
+            .joint_generated_vs_holdout
+            .iter()
+            .all(|m| m.generated_patients == 2
+                && m.holdout_patients == 2
+                && m.total_variation_distance.is_some()));
+        assert_eq!(
+            serde_yaml::to_string(&report).unwrap(),
+            serde_yaml::to_string(&describe_flat_csv(&path, &config).unwrap()).unwrap()
+        );
+        let mut ranked = ["a", "b", "c", "d"];
+        ranked.sort_by_key(|id| (flat_hash(config.split_seed, id), *id));
+        let held_out = ranked[3];
+        let source = std::fs::read_to_string(&path).unwrap();
+        let changed = source
+            .lines()
+            .map(|line| {
+                if line.starts_with(&format!("{held_out},")) {
+                    if line.ends_with(",NA") {
+                        line.replace(",NA", ",yes")
+                    } else {
+                        line.replace(",yes", ",NA")
+                    }
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&path, changed).unwrap();
+        let holdout_changed = describe_flat_csv(&path, &config).unwrap();
+        assert_eq!(
+            serde_yaml::to_string(&report.generated).unwrap(),
+            serde_yaml::to_string(&holdout_changed.generated).unwrap()
+        );
+        assert_ne!(
+            serde_yaml::to_string(&report.partitions[1]).unwrap(),
+            serde_yaml::to_string(&holdout_changed.partitions[1]).unwrap()
+        );
+        config.generator = FlatGenerator::IndependentMarginals;
+        assert_eq!(
+            describe_flat_csv(&path, &config)
+                .unwrap()
+                .joint_generated_vs_holdout
+                .len(),
+            2
+        );
+        config.generator = FlatGenerator::ConditionalCategorical;
+        config.dependencies[0] = FlatDependency {
+            parent: "b".into(),
+            child: "a".into(),
+        };
+        assert!(describe_flat_csv(&path, &config).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn marginal_generator_recombines_fitted_values_and_replays() {
+        let first = vec!["a".to_owned(), "1".to_owned()];
+        let second = vec!["b".to_owned(), "NA".to_owned()];
+        let rows = vec![&first, &second];
+        let mut seed = 41;
+        let samples: Vec<_> = (0..64)
+            .map(|_| sample_flat_marginals(&rows, 2, &mut seed))
+            .collect();
+        assert!(samples.iter().any(|row| row != &first && row != &second));
+        assert!(samples
+            .iter()
+            .all(|row| ["a", "b"].contains(&row[0].as_str())
+                && ["1", "NA"].contains(&row[1].as_str())));
+        let mut replay_seed = 41;
+        assert_eq!(
+            samples,
+            (0..64)
+                .map(|_| sample_flat_marginals(&rows, 2, &mut replay_seed))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn marginal_fit_does_not_use_holdout_values() {
+        let dir = std::env::temp_dir().join(format!(
+            "janus-flat-marginal-holdout-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fixture.csv");
+        let mut ids = vec!["a", "b", "c", "d"];
+        ids.sort_by_key(|id| (flat_hash(41, id), *id));
+        let holdout_id = ids[3];
+        let make_input = |holdout_value: &str| {
+            let mut text = String::from("no,arm,value\n");
+            for id in &ids {
+                text.push_str(&format!(
+                    "{id},LD,{}\n",
+                    if *id == holdout_id {
+                        holdout_value
+                    } else {
+                        "x"
+                    }
+                ));
+            }
+            text.push_str("e,NoLD,x\nf,NoLD,x\n");
+            text
+        };
+        let config: FlatCohortConfig = serde_yaml::from_str("schema_version: '1'\nallocation_column: arm\nallocation_values: [LD, NoLD]\ngenerator: independent_marginals\nsplit_seed: 41\ndevelopment_proportion: 0.5\nbootstrap_replicates: 100\nthresholds: {max_missingness_rate_difference: 1.0, max_categorical_tvd: 1.0, max_numeric_quantile_difference: 1.0}\nvariables:\n  - {column: value, kind: categorical, allowed_values: [x, y]}\n").unwrap();
+        std::fs::write(&path, make_input("x")).unwrap();
+        let first = describe_flat_csv(&path, &config).unwrap();
+        std::fs::write(&path, make_input("y")).unwrap();
+        let changed = describe_flat_csv(&path, &config).unwrap();
+        assert_eq!(
+            serde_yaml::to_string(&first.generated).unwrap(),
+            serde_yaml::to_string(&changed.generated).unwrap()
+        );
+        assert_ne!(
+            serde_yaml::to_string(&first.generated_vs_holdout).unwrap(),
+            serde_yaml::to_string(&changed.generated_vs_holdout).unwrap()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn flat_summary_reports_only_aggregate_group_metrics() {
         let dir = std::env::temp_dir().join(format!("janus-flat-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1868,8 +6296,21 @@ mod tests {
             schema_version: "1".into(),
             allocation_column: "arm".into(),
             allocation_values: vec!["LD".into(), "NoLD".into()],
+            row_key_column: "no".into(),
+            generator: FlatGenerator::RowBootstrap,
+            dependencies: vec![],
+            numeric_associations: vec![],
+            joint_families: vec![],
+            utility_tasks: vec![],
+            exact_match_diagnostics: false,
+            numeric_smoothing: vec![],
+            numeric_interpolation: vec![],
+            sparse_policy: FlatSparsePolicy::Fail,
             split_seed: 41,
+            generator_seed: None,
             development_proportion: 0.67,
+            development_validation_proportion: None,
+            development_validation_seed: None,
             bootstrap_replicates: 100,
             bootstrap_confidence_level: 0.95,
             expected_source_columns: vec![
@@ -1963,6 +6404,21 @@ mod tests {
         let serialized = serde_yaml::to_string(&report).unwrap();
         assert!(!serialized.contains("patient_id"));
         assert!(!serialized.contains("source_rows"));
+        let mut marginal_config = config.clone();
+        marginal_config.generator = FlatGenerator::IndependentMarginals;
+        let marginal = describe_flat_csv(&path, &marginal_config).unwrap();
+        assert!(marginal
+            .benchmark
+            .method
+            .contains("independent empirical marginal"));
+        assert_eq!(
+            marginal.generated.iter().map(|g| g.patients).sum::<usize>(),
+            marginal.split.holdout_patients
+        );
+        assert_eq!(
+            serde_yaml::to_string(&marginal).unwrap(),
+            serde_yaml::to_string(&describe_flat_csv(&path, &marginal_config).unwrap()).unwrap()
+        );
         assert!(describe_flat_csv(
             &path,
             &FlatCohortConfig {
@@ -1983,8 +6439,21 @@ mod tests {
             schema_version: "1".into(),
             allocation_column: "arm".into(),
             allocation_values: vec!["LD".into(), "NoLD".into()],
+            row_key_column: "no".into(),
+            generator: FlatGenerator::RowBootstrap,
+            dependencies: vec![],
+            numeric_associations: vec![],
+            joint_families: vec![],
+            utility_tasks: vec![],
+            exact_match_diagnostics: false,
+            numeric_smoothing: vec![],
+            numeric_interpolation: vec![],
+            sparse_policy: FlatSparsePolicy::Fail,
             split_seed: 41,
+            generator_seed: None,
             development_proportion: 0.8,
+            development_validation_proportion: None,
+            development_validation_seed: None,
             bootstrap_replicates: 100,
             bootstrap_confidence_level: 0.95,
             expected_source_columns: vec!["no".into(), "arm".into(), "score".into()],
@@ -2020,8 +6489,21 @@ mod tests {
             schema_version: "1".into(),
             allocation_column: "arm".into(),
             allocation_values: vec!["LD".into(), "NoLD".into()],
+            row_key_column: "no".into(),
+            generator: FlatGenerator::RowBootstrap,
+            dependencies: vec![],
+            numeric_associations: vec![],
+            joint_families: vec![],
+            utility_tasks: vec![],
+            exact_match_diagnostics: false,
+            numeric_smoothing: vec![],
+            numeric_interpolation: vec![],
+            sparse_policy: FlatSparsePolicy::Fail,
             split_seed: 41,
+            generator_seed: None,
             development_proportion: 0.5,
+            development_validation_proportion: None,
+            development_validation_seed: None,
             bootstrap_replicates: 100,
             bootstrap_confidence_level: 0.95,
             expected_source_columns: vec!["no".into(), "arm".into(), "value".into()],
@@ -2056,7 +6538,7 @@ mod tests {
                 }
             }
         }
-        let invalid = FlatCohortConfig {
+        let numeric = FlatCohortConfig {
             variables: vec![FlatVariable {
                 column: "value".into(),
                 kind: "numeric".into(),
@@ -2066,7 +6548,43 @@ mod tests {
             }],
             ..config
         };
-        assert!(describe_flat_csv(&path, &invalid).is_err());
+        assert!(describe_flat_csv(&path, &numeric).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn explicit_blank_and_na_absence_are_not_double_counted() {
+        let dir =
+            std::env::temp_dir().join(format!("janus-flat-absence-tokens-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fixture.csv");
+        std::fs::write(&path, "no,arm,value\na,LD,\nb,LD,NA\nc,LD,x\nd,LD,x\ne,NoLD,\nf,NoLD,NA\ng,NoLD,x\nh,NoLD,x\n").unwrap();
+        let config: FlatCohortConfig = serde_yaml::from_str("schema_version: '1'\nallocation_column: arm\nallocation_values: [LD, NoLD]\ngenerator: independent_marginals\ndevelopment_proportion: 0.5\nbootstrap_replicates: 100\nthresholds: {max_missingness_rate_difference: 1.0, max_categorical_tvd: 1.0, max_numeric_quantile_difference: 1.0}\nvariables:\n  - {column: value, kind: categorical, missing_policy: categorical_tokens, structural_absence_values: ['', 'NA'], allowed_values: [x]}\n").unwrap();
+        let report = describe_flat_csv(&path, &config).unwrap();
+        for group in &report.groups {
+            let variable = &group.variables[0];
+            assert_eq!(
+                (
+                    variable.observed,
+                    variable.missing,
+                    variable.structurally_absent
+                ),
+                (2, 0, 2)
+            );
+        }
+        for group in report
+            .partitions
+            .iter()
+            .flat_map(|p| &p.groups)
+            .chain(report.generated.iter())
+        {
+            let v = &group.variables[0];
+            assert_eq!(
+                v.observed + v.missing + v.structurally_absent,
+                group.patients
+            );
+            assert_eq!(v.missing, 0);
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2124,8 +6642,21 @@ mod tests {
             schema_version: "1".into(),
             allocation_column: "arm".into(),
             allocation_values: vec!["LD".into(), "NoLD".into()],
+            row_key_column: "no".into(),
+            generator: FlatGenerator::RowBootstrap,
+            dependencies: vec![],
+            numeric_associations: vec![],
+            joint_families: vec![],
+            utility_tasks: vec![],
+            exact_match_diagnostics: false,
+            numeric_smoothing: vec![],
+            numeric_interpolation: vec![],
+            sparse_policy: FlatSparsePolicy::Fail,
             split_seed: 2,
+            generator_seed: None,
             development_proportion: 0.5,
+            development_validation_proportion: None,
+            development_validation_seed: None,
             bootstrap_replicates: 100,
             bootstrap_confidence_level: 0.95,
             expected_source_columns: vec!["no".into(), "arm".into(), "state".into()],
