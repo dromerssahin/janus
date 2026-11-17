@@ -72,6 +72,95 @@ impl ForensicCohort {
         }
     }
 
+    /// Construct an in-memory [`ForensicCohort`] from schema-consistent candidate [`crate::candidate::Row`]
+    /// slices without imputing missing values (`""` and `"NA"` become `None`).
+    pub fn from_candidate_rows(
+        cohort_id: impl Into<String>,
+        rows: &[crate::candidate::Row],
+    ) -> Result<Self, Error> {
+        let cohort_id = cohort_id.into();
+        if cohort_id.trim().is_empty() {
+            return Err(Error::Input("forensic cohort_id must not be empty".into()));
+        }
+        if rows.is_empty() {
+            return Err(Error::Input(format!(
+                "forensic cohort '{cohort_id}' requires at least one row"
+            )));
+        }
+
+        let columns: Vec<String> = rows[0].fields.keys().cloned().collect();
+        if columns.is_empty() {
+            return Err(Error::Input(format!(
+                "forensic cohort '{cohort_id}' rows must contain at least one column"
+            )));
+        }
+        for row in rows.iter().skip(1) {
+            if row.fields.len() != columns.len()
+                || row.fields.keys().ne(columns.iter())
+            {
+                return Err(Error::Input(format!(
+                    "forensic cohort '{cohort_id}' has inconsistent row schemas"
+                )));
+            }
+        }
+
+        let mut is_numeric_col = Vec::with_capacity(columns.len());
+        for col in &columns {
+            let mut all_numeric = true;
+            let mut has_observed = false;
+            for row in rows {
+                let raw = row.fields[col].trim();
+                if !crate::candidate::token_is_missing(raw) {
+                    if let Ok(v) = raw.parse::<f64>() {
+                        if v.is_finite() {
+                            has_observed = true;
+                        } else {
+                            all_numeric = false;
+                            break;
+                        }
+                    } else {
+                        all_numeric = false;
+                        break;
+                    }
+                }
+            }
+            is_numeric_col.push(all_numeric && has_observed);
+        }
+
+        let mut forensic_rows = Vec::with_capacity(rows.len());
+        for (idx, row) in rows.iter().enumerate() {
+            let mut numeric_fields = BTreeMap::new();
+            let mut categorical_fields = BTreeMap::new();
+            for (col, &is_numeric) in columns.iter().zip(is_numeric_col.iter()) {
+                let trimmed = row.fields[col].trim();
+                if is_numeric {
+                    let val = if crate::candidate::token_is_missing(trimmed) {
+                        None
+                    } else {
+                        trimmed.parse::<f64>().ok().filter(|v| v.is_finite())
+                    };
+                    numeric_fields.insert(col.clone(), val);
+                } else {
+                    let val = if crate::candidate::token_is_missing(trimmed) {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    };
+                    categorical_fields.insert(col.clone(), val);
+                }
+            }
+            forensic_rows.push(ForensicRow {
+                patient_key: format!("{cohort_id}-row-{idx:06}"),
+                numeric_fields,
+                categorical_fields,
+            });
+        }
+
+        let cohort = Self::new(cohort_id, forensic_rows);
+        cohort.validate_keys()?;
+        Ok(cohort)
+    }
+
     pub fn validate_keys(&self) -> Result<(), Error> {
         if self.cohort_id.trim().is_empty() {
             return Err(Error::Input("forensic cohort_id must not be empty".into()));
@@ -466,6 +555,22 @@ fn aggregate_classifier_metrics(metrics: &[&DiscriminatorMetrics]) -> AggregateC
     }
 }
 
+const MISSING_CATEGORICAL_LEVEL: &str = "__JANUS_MISSING__";
+
+fn extract_categorical_level(row: &ForensicRow, var: &str) -> Option<String> {
+    match row.categorical_fields.get(var) {
+        Some(Some(val)) => {
+            let trimmed = val.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("NA") {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        _ => None,
+    }
+}
+
 fn build_standardized_features(
     training: &ForensicCohort,
     reference: &ForensicCohort,
@@ -475,40 +580,38 @@ fn build_standardized_features(
 ) -> Result<(Array2<f64>, Array2<f64>), Error> {
     let num_list: Vec<String> = numeric_vars.iter().cloned().collect();
 
-    // Only encode categorical levels if there are no numeric features, or encode reference-coded
-    // categorical indicators when numeric features are absent. Including numeric features first
-    // avoids collinearity in logistic regression.
     let mut cat_levels: Vec<(String, String)> = Vec::new();
-    if num_list.is_empty() {
-        for var in categorical_vars {
-            let mut levels = BTreeSet::new();
-            for cohort in [training, reference, generated] {
-                for row in &cohort.rows {
-                    if let Some(Some(val)) = row.categorical_fields.get(var) {
-                        let trimmed = val.trim();
-                        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("NA") {
-                            levels.insert(trimmed.to_string());
-                        }
+    for var in categorical_vars {
+        let mut levels = BTreeSet::new();
+        let mut has_missing = false;
+        for cohort in [training, reference, generated] {
+            for row in &cohort.rows {
+                match extract_categorical_level(row, var) {
+                    Some(level) => {
+                        levels.insert(level);
+                    }
+                    None => {
+                        has_missing = true;
                     }
                 }
             }
-            // Drop first level as reference category to prevent exact collinearity.
+        }
+        if has_missing {
+            levels.insert(MISSING_CATEGORICAL_LEVEL.to_string());
+        }
+        // Drop first level as reference category to prevent exact collinearity.
+        if levels.len() > 1 {
             for level in levels.into_iter().skip(1) {
                 cat_levels.push((var.clone(), level));
             }
         }
     }
 
-    let n_cols = num_list.len() + cat_levels.len();
-    if n_cols == 0 {
-        return Err(Error::Input(
-            "forensic cohorts must contain at least one observed numeric or multi-level categorical feature".into(),
-        ));
-    }
-
-    // Compute training mean and std for numeric columns so scaling uses training statistics only.
-    let mut means = vec![0.0_f64; n_cols];
-    let mut stds = vec![1.0_f64; n_cols];
+    // Compute training mean and std for numeric columns so scaling uses training statistics only,
+    // and track numeric columns with missing/non-finite entries for explicit missing indicators.
+    let mut means = vec![0.0_f64; num_list.len()];
+    let mut stds = vec![1.0_f64; num_list.len()];
+    let mut numeric_missing_indices: Vec<usize> = Vec::new();
 
     for (col_idx, var) in num_list.iter().enumerate() {
         let vals: Vec<f64> = training
@@ -524,27 +627,57 @@ fn build_standardized_features(
             means[col_idx] = mean;
             stds[col_idx] = if std > 1e-9 { std } else { 1.0 };
         }
+
+        let has_missing = [training, reference, generated].iter().any(|cohort| {
+            cohort.rows.iter().any(|row| {
+                row.numeric_fields
+                    .get(var)
+                    .and_then(|v| *v)
+                    .filter(|v| v.is_finite())
+                    .is_none()
+            })
+        });
+        if has_missing {
+            numeric_missing_indices.push(col_idx);
+        }
+    }
+
+    let n_cols = num_list.len() + numeric_missing_indices.len() + cat_levels.len();
+    if n_cols == 0 {
+        return Err(Error::Input(
+            "forensic cohorts must contain at least one observed numeric or multi-level categorical feature".into(),
+        ));
     }
 
     let extract_matrix = |cohort: &ForensicCohort| -> Result<Array2<f64>, Error> {
         let mut data = Vec::with_capacity(cohort.rows.len() * n_cols);
         for row in &cohort.rows {
             for (col_idx, var) in num_list.iter().enumerate() {
-                let raw = row
+                let standardized = match row
                     .numeric_fields
                     .get(var)
                     .and_then(|v| *v)
                     .filter(|v| v.is_finite())
-                    .unwrap_or(means[col_idx]);
-                data.push((raw - means[col_idx]) / stds[col_idx]);
+                {
+                    Some(v) => (v - means[col_idx]) / stds[col_idx],
+                    None => 0.0,
+                };
+                data.push(standardized);
+            }
+            for &col_idx in &numeric_missing_indices {
+                let var = &num_list[col_idx];
+                let is_missing = row
+                    .numeric_fields
+                    .get(var)
+                    .and_then(|v| *v)
+                    .filter(|v| v.is_finite())
+                    .is_none();
+                data.push(if is_missing { 1.0 } else { 0.0 });
             }
             for (var, level) in &cat_levels {
-                let is_match = row
-                    .categorical_fields
-                    .get(var)
-                    .and_then(|v| v.as_ref())
-                    .is_some_and(|v| v.trim() == level);
-                data.push(if is_match { 1.0 } else { 0.0 });
+                let observed = extract_categorical_level(row, var);
+                let row_level = observed.as_deref().unwrap_or(MISSING_CATEGORICAL_LEVEL);
+                data.push(if row_level == level { 1.0 } else { 0.0 });
             }
         }
         Array2::from_shape_vec((cohort.rows.len(), n_cols), data)
@@ -1064,5 +1197,209 @@ mod tests {
 
         manifest.software_version.clear();
         assert!(manifest.validate().is_err());
+    }
+
+    #[test]
+    fn mixed_numeric_and_categorical_cohorts_detect_categorical_shift_even_when_numeric_matches() {
+        let seeds = [101_u64, 202_u64, 303_u64];
+        let training = build_fictional_cohort("mix-train", 60, 11, 0.0, 0.10);
+        let reference = build_fictional_cohort("mix-ref", 60, 22, 0.0, 0.10);
+        // Same numeric distribution (mean_shift = 0.0), only categorical distribution differs.
+        let generated = build_fictional_cohort("mix-gen", 60, 33, 0.0, 0.90);
+
+        let manifest =
+            orchestrate_forensic_suite(&training, &generated, &reference, &seeds).unwrap();
+        manifest.validate().unwrap();
+
+        assert_eq!(manifest.outcome, ForensicOutcome::Discriminable);
+        let lr = manifest
+            .aggregate_metrics
+            .logistic_regression
+            .as_ref()
+            .unwrap();
+        let rf = manifest.aggregate_metrics.random_forest.as_ref().unwrap();
+        assert!(
+            lr.mean_auc_roc > 0.7,
+            "expected LR AUC > 0.7 from categorical shift alongside numeric columns, got {}",
+            lr.mean_auc_roc
+        );
+        assert!(
+            rf.mean_auc_roc > 0.7,
+            "expected RF AUC > 0.7 from categorical shift alongside numeric columns, got {}",
+            rf.mean_auc_roc
+        );
+    }
+
+    #[test]
+    fn missing_numeric_values_are_distinguished_from_observed_zero_via_explicit_indicators() {
+        let mut train_rows = Vec::new();
+        let mut ref_rows = Vec::new();
+        let mut gen_rows = Vec::new();
+        for idx in 0..40 {
+            train_rows.push(ForensicRow {
+                patient_key: format!("tr-{idx:03}"),
+                numeric_fields: BTreeMap::from([("biomarker".into(), Some(0.0))]),
+                categorical_fields: BTreeMap::new(),
+            });
+            ref_rows.push(ForensicRow {
+                patient_key: format!("rf-{idx:03}"),
+                numeric_fields: BTreeMap::from([("biomarker".into(), Some(0.0))]),
+                categorical_fields: BTreeMap::new(),
+            });
+            gen_rows.push(ForensicRow {
+                patient_key: format!("gn-{idx:03}"),
+                numeric_fields: BTreeMap::from([("biomarker".into(), None)]),
+                categorical_fields: BTreeMap::new(),
+            });
+        }
+        let training = ForensicCohort::new("zero-train", train_rows);
+        let reference = ForensicCohort::new("zero-ref", ref_rows);
+        let generated = ForensicCohort::new("na-gen", gen_rows);
+
+        let num_vars = BTreeSet::from(["biomarker".to_string()]);
+        let cat_vars = BTreeSet::new();
+        let (ref_x, gen_x) =
+            build_standardized_features(&training, &reference, &generated, &num_vars, &cat_vars)
+                .unwrap();
+        // Column 0: standardized value (0.0); Column 1: explicit is_missing indicator (0.0 vs 1.0)
+        assert_eq!(ref_x.ncols(), 2);
+        assert_eq!(gen_x.ncols(), 2);
+        assert_eq!(ref_x[[0, 1]], 0.0);
+        assert_eq!(gen_x[[0, 1]], 1.0);
+
+        // NumericTable observed_column also keeps Some(0.0) and excludes None
+        let mut real_mat = ndarray::Array2::from_elem((40, 1), Some(0.0));
+        let synth_mat = ndarray::Array2::from_elem((40, 1), None);
+        real_mat[[0, 0]] = Some(0.0);
+        let real_tbl = crate::tabular::NumericTable {
+            columns: vec!["biomarker".into()],
+            data: real_mat,
+        };
+        let synth_tbl = crate::tabular::NumericTable {
+            columns: vec!["biomarker".into()],
+            data: synth_mat,
+        };
+        assert_eq!(real_tbl.observed_column(0).len(), 40);
+        assert!(synth_tbl.observed_column(0).is_empty());
+        assert_eq!(synth_tbl.missing_count(0), 40);
+
+        let manifest =
+            orchestrate_forensic_suite(&training, &generated, &reference, &[11, 22, 33]).unwrap();
+        manifest.validate().unwrap();
+        assert_eq!(manifest.outcome, ForensicOutcome::Discriminable);
+        let lr = manifest
+            .aggregate_metrics
+            .logistic_regression
+            .as_ref()
+            .unwrap();
+        let rf = manifest.aggregate_metrics.random_forest.as_ref().unwrap();
+        assert!(lr.mean_auc_roc > 0.7, "expected LR AUC > 0.7, got {}", lr.mean_auc_roc);
+        assert!(rf.mean_auc_roc > 0.7, "expected RF AUC > 0.7, got {}", rf.mean_auc_roc);
+    }
+
+    #[test]
+    fn from_candidate_rows_preserves_missing_tokens_as_none_and_validates_schema() {
+        use crate::candidate::Row;
+
+        let rows = vec![
+            Row::from_pairs([
+                ("age", "55.5"),
+                ("score", "0"),
+                ("grade", "high"),
+                ("all_missing", ""),
+            ]),
+            Row::from_pairs([
+                ("age", ""),
+                ("score", "NA"),
+                ("grade", "na"),
+                ("all_missing", "NA"),
+            ]),
+            Row::from_pairs([
+                ("age", "62"),
+                ("score", " 3.0 "),
+                ("grade", ""),
+                ("all_missing", "  "),
+            ]),
+        ];
+
+        let cohort = ForensicCohort::from_candidate_rows("cand", &rows).unwrap();
+        cohort.validate_keys().unwrap();
+        assert_eq!(cohort.rows.len(), 3);
+        assert_eq!(cohort.rows[0].patient_key, "cand-row-000000");
+        assert_eq!(cohort.rows[1].patient_key, "cand-row-000001");
+        assert_eq!(cohort.rows[2].patient_key, "cand-row-000002");
+
+        assert_eq!(cohort.rows[0].numeric_fields.get("age"), Some(&Some(55.5)));
+        assert_eq!(cohort.rows[1].numeric_fields.get("age"), Some(&None));
+        assert_eq!(cohort.rows[0].numeric_fields.get("score"), Some(&Some(0.0)));
+        assert_eq!(cohort.rows[1].numeric_fields.get("score"), Some(&None));
+        assert_eq!(cohort.rows[2].numeric_fields.get("score"), Some(&Some(3.0)));
+
+        assert_eq!(
+            cohort.rows[0].categorical_fields.get("grade"),
+            Some(&Some("high".to_string()))
+        );
+        assert_eq!(cohort.rows[1].categorical_fields.get("grade"), Some(&None));
+        assert_eq!(cohort.rows[2].categorical_fields.get("grade"), Some(&None));
+        assert_eq!(
+            cohort.rows[0].categorical_fields.get("all_missing"),
+            Some(&None)
+        );
+
+        // Reject empty rows, empty cohort_id, and inconsistent row schemas
+        assert!(ForensicCohort::from_candidate_rows("cand", &[]).is_err());
+        assert!(ForensicCohort::from_candidate_rows(" ", &rows).is_err());
+        let bad_rows = vec![
+            Row::from_pairs([("a", "1"), ("b", "x")]),
+            Row::from_pairs([("a", "2"), ("c", "y")]),
+        ];
+        assert!(ForensicCohort::from_candidate_rows("bad", &bad_rows).is_err());
+    }
+
+    #[test]
+    fn categorical_missingness_alongside_numeric_is_encoded_with_explicit_missing_level() {
+        let mut train_rows = Vec::new();
+        let mut ref_rows = Vec::new();
+        let mut gen_rows = Vec::new();
+        for idx in 0..40 {
+            let x = (idx as f64) * 0.1;
+            train_rows.push(ForensicRow {
+                patient_key: format!("cm-tr-{idx:03}"),
+                numeric_fields: BTreeMap::from([("x".into(), Some(x))]),
+                categorical_fields: BTreeMap::from([(
+                    "cat".into(),
+                    Some(if idx % 2 == 0 { "A" } else { "B" }.to_string()),
+                )]),
+            });
+            ref_rows.push(ForensicRow {
+                patient_key: format!("cm-rf-{idx:03}"),
+                numeric_fields: BTreeMap::from([("x".into(), Some(x))]),
+                categorical_fields: BTreeMap::from([(
+                    "cat".into(),
+                    Some(if idx % 2 == 0 { "A" } else { "B" }.to_string()),
+                )]),
+            });
+            gen_rows.push(ForensicRow {
+                patient_key: format!("cm-gn-{idx:03}"),
+                numeric_fields: BTreeMap::from([("x".into(), Some(x))]),
+                categorical_fields: BTreeMap::from([("cat".into(), None)]),
+            });
+        }
+        let training = ForensicCohort::new("cm-train", train_rows);
+        let reference = ForensicCohort::new("cm-ref", ref_rows);
+        let generated = ForensicCohort::new("cm-gen", gen_rows);
+
+        let manifest =
+            orchestrate_forensic_suite(&training, &generated, &reference, &[11, 22, 33]).unwrap();
+        manifest.validate().unwrap();
+        assert_eq!(manifest.outcome, ForensicOutcome::Discriminable);
+        let lr = manifest
+            .aggregate_metrics
+            .logistic_regression
+            .as_ref()
+            .unwrap();
+        let rf = manifest.aggregate_metrics.random_forest.as_ref().unwrap();
+        assert!(lr.mean_auc_roc > 0.9, "expected LR AUC > 0.9, got {}", lr.mean_auc_roc);
+        assert!(rf.mean_auc_roc > 0.9, "expected RF AUC > 0.9, got {}", rf.mean_auc_roc);
     }
 }

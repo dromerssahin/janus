@@ -289,3 +289,44 @@ candidate-comparison infrastructure:
   - No baseline-neural orchestration runner is implemented yet (future work).
 - **Next actions**: remains user-directed—Phase 4 completes infrastructure for
   candidate comparison; no clinical, causal, or privacy claim follows.
+
+## Phase 5: In-Memory Neural IPC, Candidate Comparison & End-to-End CLI Orchestration (2026-11-16)
+
+Phase 5 completes end-to-end CLI orchestration, in-memory neural IPC, and
+multi-candidate comparison while keeping `experimental/neural/` untouched and
+preserving all `AGENTS.md` bounded-claim limits:
+
+- **In-memory neural IPC (`--stdio`)**:
+  - `scripts/neural_bridge.py --stdio` and
+    `crates/janus/src/neural.rs::run_neural_bridge_in_memory` transfer training
+    rows, `fit_seed`, `sample_seeds`, and sampled rows over JSON stdio without
+    writing `samples.csv` or `model.pkl` in aggregate-only workflows.
+  - `NeuralGeneratorManifest` adds optional `fixture_fingerprint` so standard
+    fictional `janus-cli generate --generator neural-ctgan` runs that match a
+    `Study` emit `fixture.yaml` and integrate with
+    `janus-cli evaluate --synthetic-manifest`.
+- **Candidate comparison & interaction search**:
+  - `crates/janus/src/candidate.rs` includes `InteractionDagCandidate` and
+    `NeuralCandidate` alongside `ForestCandidate` and `DagCandidate`.
+  - `janus-cli compare-candidates` runs `compare_candidates` and
+    `orchestrate_forensic_suite` strictly in memory across shared splits,
+    denominators, and seeds, emitting only `comparison_manifest.json` and
+    `forensic_manifests.json`.
+- **CLI upgrades & Phase 3 validation hooks**:
+  - `janus-cli generate --generator neural-ctgan --in-memory-aggregate` emits
+    aggregate observed/missing variable summaries (`aggregate_summary.json`)
+    and `manifest.json` only, with no synthetic rows or model weights on disk.
+  - `janus-cli forensic-eval` adds `--suite`, `--training`, and `--seeds` to
+    run `orchestrate_forensic_suite` (Chi-squared, KS, Logistic Regression,
+    Random Forest, `<10` row small-cell suppression) and adds Chi-squared tests
+    for categorical columns in legacy single-seed mixed-cohort mode.
+  - `janus-cli validate-contract` adds optional `--neurosurgical-cohort`,
+    `--survival-real`, `--survival-synthetic`, and `--output` hooks invoking
+    `validate_neurosurgical_cohort` and `compare_survival_curves`.
+  - `audit-reproducibility` supports both `fnv1a64-yaml` and `sha256` lockfile
+    fingerprints.
+- **Bounded claims & remaining limits**:
+  - Technical validity, reproducibility, and aggregate comparisons remain
+    bounded to recorded software, seeds, and fictional or inspected inputs.
+  - No clinical validity, independent validation, causality, privacy safety, or
+    GPU reproducibility claim is established; GPU operation remains untested.

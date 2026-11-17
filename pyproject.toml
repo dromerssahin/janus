@@ -8,3 +8,12 @@ dependencies = [
     "pandas>=2.0",
     "torch>=2.0",
 ]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = ["datasets", "target", "experimental", ".venv", ".git"]

@@ -1,9 +1,6 @@
 use crate::Error;
-use linfa::prelude::*;
-use linfa_logistic::LogisticRegression;
-use ndarray::{Array1, Array2, Axis};
+use ndarray::Array2;
 use ndarray_stats::CorrelationExt;
-use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
 use serde::{Deserialize, Serialize};
 use statrs::distribution::{ChiSquared, ContinuousCDF};
 use std::collections::{BTreeMap, BTreeSet};
@@ -234,6 +231,98 @@ pub fn correlation_distance(
     })
 }
 
+fn pairwise_optional_pearson_matrix(matrix: &Array2<Option<f64>>) -> Array2<f64> {
+    let n_rows = matrix.nrows();
+    let n_vars = matrix.ncols();
+    let mut corr = Array2::<f64>::eye(n_vars);
+
+    for i in 0..n_vars {
+        for j in (i + 1)..n_vars {
+            let mut pairs: Vec<(f64, f64)> = Vec::new();
+            for r in 0..n_rows {
+                if let (Some(x), Some(y)) = (matrix[[r, i]], matrix[[r, j]]) {
+                    if x.is_finite() && y.is_finite() {
+                        pairs.push((x, y));
+                    }
+                }
+            }
+            let r_val = if pairs.len() < 2 {
+                0.0
+            } else {
+                let first_x = pairs[0].0;
+                let first_y = pairs[0].1;
+                if pairs.iter().all(|&(x, _)| x == first_x)
+                    || pairs.iter().all(|&(_, y)| y == first_y)
+                {
+                    0.0
+                } else {
+                    let count = pairs.len() as f64;
+                    let mean_x = pairs.iter().map(|&(x, _)| x).sum::<f64>() / count;
+                    let mean_y = pairs.iter().map(|&(_, y)| y).sum::<f64>() / count;
+                    let mut cov_xy = 0.0;
+                    let mut var_x = 0.0;
+                    let mut var_y = 0.0;
+                    for &(x, y) in &pairs {
+                        let dx = x - mean_x;
+                        let dy = y - mean_y;
+                        cov_xy += dx * dy;
+                        var_x += dx * dx;
+                        var_y += dy * dy;
+                    }
+                    let denom = (var_x * var_y).sqrt();
+                    if denom <= 0.0 || !denom.is_finite() {
+                        0.0
+                    } else {
+                        let raw = cov_xy / denom;
+                        if raw.is_finite() {
+                            raw.clamp(-1.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                    }
+                }
+            };
+            corr[[i, j]] = r_val;
+            corr[[j, i]] = r_val;
+        }
+    }
+    corr
+}
+
+/// Compare pairwise Pearson correlation matrices over optional continuous variables
+/// (rows=samples, cols=variables) using only complete finite observed pairs `(Some(x), Some(y))`.
+pub fn correlation_distance_optional(
+    real_matrix: &Array2<Option<f64>>,
+    synthetic_matrix: &Array2<Option<f64>>,
+) -> Result<CorrelationDistance, Error> {
+    let n_vars = real_matrix.ncols();
+    if n_vars == 0 || synthetic_matrix.ncols() != n_vars {
+        return Err(Error::Input(
+            "correlation_distance_optional requires non-zero matching column counts".into(),
+        ));
+    }
+    if real_matrix.nrows() < 2 || synthetic_matrix.nrows() < 2 {
+        return Err(Error::Input(
+            "correlation_distance_optional requires at least 2 rows per dataset".into(),
+        ));
+    }
+
+    let c_real = pairwise_optional_pearson_matrix(real_matrix);
+    let c_synth = pairwise_optional_pearson_matrix(synthetic_matrix);
+    let diff = &c_real - &c_synth;
+    let frobenius_norm = diff
+        .mapv(|x| if x.is_finite() { x * x } else { 0.0 })
+        .sum()
+        .sqrt();
+    let normalized_distance = frobenius_norm / ((n_vars * n_vars) as f64).sqrt();
+
+    Ok(CorrelationDistance {
+        frobenius_norm,
+        normalized_distance,
+        n_variables: n_vars,
+    })
+}
+
 fn shannon_entropy(sequences: &[Vec<String>]) -> f64 {
     if sequences.is_empty() {
         return 0.0;
@@ -277,124 +366,17 @@ pub fn train_discriminator(
     synthetic_features: &Array2<f64>,
     seed: u64,
 ) -> Result<DiscriminatorMetrics, Error> {
-    let n_real = real_features.nrows();
-    let n_synth = synthetic_features.nrows();
-    let n_cols = real_features.ncols();
-    if n_real == 0 || n_synth == 0 || n_cols == 0 || synthetic_features.ncols() != n_cols {
-        return Err(Error::Input(
-            "discriminator requires non-empty feature matrices with matching columns".into(),
-        ));
-    }
-
-    let total = n_real + n_synth;
-    let combined_x =
-        ndarray::concatenate(Axis(0), &[real_features.view(), synthetic_features.view()])
-            .map_err(|e| Error::Input(format!("failed to concatenate features: {e}")))?;
-    let mut labels = Vec::with_capacity(total);
-    labels.extend(std::iter::repeat_n(0usize, n_real));
-    labels.extend(std::iter::repeat_n(1usize, n_synth));
-
-    let mut indices: Vec<usize> = (0..total).collect();
-    let mut rng = StdRng::seed_from_u64(seed);
-    indices.shuffle(&mut rng);
-
-    let n_train = ((total as f64) * 0.8).round() as usize;
-    let n_train = n_train.clamp(1, total.saturating_sub(1));
-    let n_test = total - n_train;
-    if n_test == 0 {
-        return Err(Error::Input(
-            "discriminator requires at least 2 samples for 80/20 split".into(),
-        ));
-    }
-
-    let train_idx = &indices[..n_train];
-    let test_idx = &indices[n_train..];
-
-    let x_train = combined_x.select(Axis(0), train_idx);
-    let y_train = Array1::from_iter(train_idx.iter().map(|&i| labels[i]));
-    let x_test = combined_x.select(Axis(0), test_idx);
-    let y_test: Vec<usize> = test_idx.iter().map(|&i| labels[i]).collect();
-
-    let train_ds = Dataset::new(x_train, y_train);
-    let model = LogisticRegression::default()
-        .max_iterations(200)
-        .fit(&train_ds)
-        .map_err(|e| Error::Input(format!("logistic regression fit failed: {e}")))?;
-
-    let probs = model.predict_probabilities(&x_test);
-    let preds = model.predict(&x_test);
-
-    let mut tp = 0usize;
-    let mut fp = 0usize;
-    let mut tn = 0usize;
-    let mut fn_ = 0usize;
-    for (pred, &truth) in preds.iter().zip(y_test.iter()) {
-        match (*pred, truth) {
-            (1, 1) => tp += 1,
-            (1, 0) => fp += 1,
-            (0, 0) => tn += 1,
-            (0, 1) => fn_ += 1,
-            _ => {}
-        }
-    }
-
-    let accuracy = (tp + tn) as f64 / n_test as f64;
-    let precision = if tp + fp > 0 {
-        tp as f64 / (tp + fp) as f64
-    } else {
-        0.0
-    };
-    let recall = if tp + fn_ > 0 {
-        tp as f64 / (tp + fn_) as f64
-    } else {
-        0.0
-    };
-    let auc_roc = compute_auc_roc(probs.as_slice().unwrap_or(&[]), &y_test);
-
-    Ok(DiscriminatorMetrics {
-        auc_roc,
-        accuracy,
-        precision,
-        recall,
-        n_train,
-        n_test,
-    })
-}
-
-fn compute_auc_roc(scores: &[f64], labels: &[usize]) -> f64 {
-    let n_pos = labels.iter().filter(|&&y| y == 1).count() as f64;
-    let n_neg = labels.iter().filter(|&&y| y == 0).count() as f64;
-    if n_pos == 0.0 || n_neg == 0.0 || scores.len() != labels.len() {
-        return 0.5;
-    }
-
-    let mut pairs: Vec<(f64, usize)> = scores.iter().copied().zip(labels.iter().copied()).collect();
-    pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
-
-    let mut tp = 0.0;
-    let mut fp = 0.0;
-    let mut prev_tp = 0.0;
-    let mut prev_fp = 0.0;
-    let mut auc = 0.0;
-
-    for (_, label) in pairs {
-        if label == 1 {
-            tp += 1.0;
-        } else {
-            fp += 1.0;
-        }
-        auc += (fp - prev_fp) * (tp + prev_tp) / 2.0;
-        prev_tp = tp;
-        prev_fp = fp;
-    }
-
-    auc / (n_pos * n_neg)
+    crate::forensic_workflow::train_logistic_discriminator(
+        real_features,
+        synthetic_features,
+        seed,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::Rng;
+    use rand::{rngs::StdRng, Rng, SeedableRng};
 
     #[test]
     fn test_ks_identical_distributions() {
@@ -466,5 +448,97 @@ mod tests {
             "expected AUC near 0.5 for indistinguishable random features, got {}",
             metrics.auc_roc
         );
+    }
+
+    #[test]
+    fn test_correlation_distance_optional_pairwise_complete_and_zero_variance() {
+        // Real matrix with perfect correlation y = 2*x across observed rows
+        let real_complete = Array2::from_shape_vec(
+            (4, 2),
+            vec![1.0, 2.0, 2.0, 4.0, 3.0, 6.0, 4.0, 8.0],
+        )
+        .unwrap();
+        let real_opt = real_complete.mapv(Some);
+
+        // Synthetic matrix has extra incomplete rows that must not be imputed as 0.0
+        let synth_opt = Array2::from_shape_vec(
+            (6, 2),
+            vec![
+                Some(1.0),
+                Some(2.0),
+                Some(2.0),
+                Some(4.0),
+                Some(3.0),
+                Some(6.0),
+                Some(4.0),
+                Some(8.0),
+                Some(100.0),
+                None,
+                None,
+                Some(-100.0),
+            ],
+        )
+        .unwrap();
+        let dist = correlation_distance_optional(&real_opt, &synth_opt).unwrap();
+        assert!(dist.frobenius_norm < 1e-12);
+        assert!(dist.normalized_distance < 1e-12);
+        assert_eq!(dist.n_variables, 2);
+
+        // Verify exact match with correlation_distance on complete matrices
+        let synth_flipped = Array2::from_shape_vec(
+            (4, 2),
+            vec![1.0, 8.0, 2.0, 6.0, 3.0, 4.0, 4.0, 2.0],
+        )
+        .unwrap();
+        let d_full = correlation_distance(&real_complete, &synth_flipped).unwrap();
+        let d_opt =
+            correlation_distance_optional(&real_opt, &synth_flipped.mapv(Some)).unwrap();
+        assert!((d_full.frobenius_norm - d_opt.frobenius_norm).abs() < 1e-12);
+        assert!((d_full.normalized_distance - d_opt.normalized_distance).abs() < 1e-12);
+
+        // Zero-variance column (repeated 0.1) and <2 complete pairs default to off-diagonal 0.0
+        let zero_var = Array2::from_shape_vec(
+            (3, 2),
+            vec![
+                Some(0.1),
+                Some(1.0),
+                Some(0.1),
+                Some(2.0),
+                Some(0.1),
+                Some(3.0),
+            ],
+        )
+        .unwrap();
+        let one_pair = Array2::from_shape_vec(
+            (3, 2),
+            vec![Some(1.0), Some(1.0), Some(2.0), None, None, Some(3.0)],
+        )
+        .unwrap();
+        let d_edge = correlation_distance_optional(&zero_var, &one_pair).unwrap();
+        assert!(d_edge.frobenius_norm < 1e-12);
+    }
+
+    #[test]
+    fn test_train_discriminator_separable_probability_orientation_across_seeds() {
+        let mut rng = StdRng::seed_from_u64(7);
+        let n = 60;
+        let mut real_vec = Vec::with_capacity(n * 2);
+        let mut synth_vec = Vec::with_capacity(n * 2);
+        for _ in 0..n {
+            real_vec.push(rng.gen_range(-2.0..-0.5));
+            real_vec.push(rng.gen_range(-1.0..1.0));
+            synth_vec.push(rng.gen_range(0.5..2.0));
+            synth_vec.push(rng.gen_range(-1.0..1.0));
+        }
+        let real = Array2::from_shape_vec((n, 2), real_vec).unwrap();
+        let synth = Array2::from_shape_vec((n, 2), synth_vec).unwrap();
+        for seed in [1_u64, 2, 3, 42, 101] {
+            let metrics = train_discriminator(&real, &synth, seed).unwrap();
+            assert!(
+                metrics.auc_roc > 0.9,
+                "seed {seed} expected AUC > 0.9 (not inverted), got {}",
+                metrics.auc_roc
+            );
+        }
     }
 }

@@ -1173,10 +1173,14 @@ pub struct ReproducibilityAuditReport {
 
 fn normalize_hash_token(raw: &str) -> String {
     let trimmed = raw.trim();
-    let stripped = trimmed
-        .strip_prefix("sha256:")
-        .or_else(|| trimmed.strip_prefix("SHA256:"))
-        .unwrap_or(trimmed);
+    let stripped = if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("sha256:"))
+    {
+        &trimmed[7..]
+    } else {
+        trimmed
+    };
     stripped.to_ascii_lowercase()
 }
 
@@ -1231,7 +1235,7 @@ fn lookup_object<'a>(
 /// Audit a run manifest JSON value (and optional split manifest) against the current replay environment.
 ///
 /// Validation checks:
-/// 1. `lockfile_fingerprint`: matches current `Cargo.lock` SHA-256 hash.
+/// 1. `lockfile_fingerprint`: matches current `Cargo.lock` (`sha256:...` or `fnv1a64-yaml:...`).
 /// 2. `platform_metadata`: compares OS and CPU architecture against manifest (warns if different in non-strict mode).
 /// 3. `split_fingerprint`: if `splits_value` is provided, verifies holdout / patient-allocation fingerprint matches manifest.
 /// 4. `software_versions`: reports current Rust toolchain, package version, and key dependency versions vs manifest.
@@ -1248,8 +1252,7 @@ pub fn audit_reproducibility(
     let mut warnings = Vec::new();
     let mut hard_failure = false;
 
-    // 1. Lockfile fingerprint check (SHA-256 of Cargo.lock)
-    let actual_lock = cargo_lock_sha256();
+    // 1. Lockfile fingerprint check (SHA-256 or FNV-1a YAML fingerprint of Cargo.lock)
     let expected_lock_opt = lookup_str(
         manifest_value,
         &[
@@ -1264,26 +1267,38 @@ pub fn audit_reproducibility(
             &["software", "dependency_lock_fingerprint"],
         ],
     );
-    let (lock_passed, expected_lock_str, lock_msg) = match expected_lock_opt {
-        Some(exp) if normalize_hash_token(exp) == normalize_hash_token(&actual_lock) => (
-            true,
-            exp.to_string(),
-            "Cargo.lock SHA-256 fingerprint matches manifest".to_string(),
-        ),
-        Some(exp) => (
-            false,
-            exp.to_string(),
-            format!(
-                "lockfile_fingerprint mismatch: manifest recorded '{exp}', current Cargo.lock is '{actual_lock}'"
-            ),
-        ),
-        None => (
-            false,
-            "missing".to_string(),
-            format!(
-                "lockfile_fingerprint missing in manifest (current Cargo.lock is '{actual_lock}')"
-            ),
-        ),
+    let (actual_lock, lock_passed, expected_lock_str, lock_msg) = match expected_lock_opt {
+        Some(exp) if exp.to_ascii_lowercase().starts_with("fnv1a64-yaml:") => {
+            let actual_yaml_lock = crate::yaml_fingerprint(&include_str!("../../../Cargo.lock"))?;
+            let matched = normalize_hash_token(exp) == normalize_hash_token(&actual_yaml_lock);
+            let msg = if matched {
+                "Cargo.lock fnv1a64-yaml fingerprint matches manifest".to_string()
+            } else {
+                format!(
+                    "lockfile_fingerprint mismatch: manifest recorded '{exp}', current Cargo.lock is '{actual_yaml_lock}'"
+                )
+            };
+            (actual_yaml_lock, matched, exp.to_string(), msg)
+        }
+        Some(exp) => {
+            let actual_sha_lock = cargo_lock_sha256();
+            let matched = normalize_hash_token(exp) == normalize_hash_token(&actual_sha_lock);
+            let msg = if matched {
+                "Cargo.lock SHA-256 fingerprint matches manifest".to_string()
+            } else {
+                format!(
+                    "lockfile_fingerprint mismatch: manifest recorded '{exp}', current Cargo.lock is '{actual_sha_lock}'"
+                )
+            };
+            (actual_sha_lock, matched, exp.to_string(), msg)
+        }
+        None => {
+            let actual_sha_lock = cargo_lock_sha256();
+            let msg = format!(
+                "lockfile_fingerprint missing in manifest (current Cargo.lock is '{actual_sha_lock}')"
+            );
+            (actual_sha_lock, false, "missing".to_string(), msg)
+        }
     };
     if !lock_passed {
         hard_failure = true;
@@ -2113,5 +2128,56 @@ mod tests {
         // Same platform difference in strict mode sets reproducible = false
         let report_strict_platform = audit_reproducibility(&diff_platform, None, true).unwrap();
         assert!(!report_strict_platform.reproducible);
+    }
+
+    #[test]
+    fn reproducibility_audit_accepts_fnv1a64_yaml_lockfile_and_split_fingerprints() {
+        let yaml_lock = crate::yaml_fingerprint(&include_str!("../../../Cargo.lock")).unwrap();
+        assert!(yaml_lock.starts_with("fnv1a64-yaml:"));
+        let software = crate::software_identity().unwrap();
+        assert_eq!(software.dependency_lock_fingerprint, yaml_lock);
+
+        let manifest = serde_json::json!({
+            "schema_version": "1",
+            "software_version": software.package_version,
+            "reference_fingerprint": "fnv1a64-yaml:abcdef0123456789",
+            "software": {
+                "package_version": software.package_version,
+                "rustc": software.rustc,
+                "target": software.target,
+                "dependency_lock_fingerprint": yaml_lock,
+                "operating_system": software.operating_system,
+                "architecture": software.architecture,
+            }
+        });
+        let splits = serde_json::json!({
+            "schema_version": "1",
+            "holdout_fingerprint": "FNV1A64-YAML:ABCDEF0123456789"
+        });
+
+        let report = audit_reproducibility(&manifest, Some(&splits), true).unwrap();
+        assert!(report.reproducible);
+        assert!(report.warnings.is_empty());
+        assert_eq!(report.checks.len(), 4);
+        assert!(report.checks.iter().all(|c| c.passed));
+        assert_eq!(report.checks[0].name, "lockfile_fingerprint");
+        assert_eq!(report.checks[0].actual, yaml_lock);
+
+        // Mismatched fnv1a64-yaml lockfile fingerprint fails strictly and reports fnv1a64-yaml actual
+        let bad_yaml_lock = serde_json::json!({
+            "software": {
+                "dependency_lock_fingerprint": "fnv1a64-yaml:0000000000000000",
+                "operating_system": std::env::consts::OS,
+                "architecture": std::env::consts::ARCH
+            }
+        });
+        let report_bad = audit_reproducibility(&bad_yaml_lock, None, true).unwrap();
+        assert!(!report_bad.reproducible);
+        assert!(!report_bad.checks[0].passed);
+        assert_eq!(report_bad.checks[0].actual, yaml_lock);
+        assert!(report_bad
+            .warnings
+            .iter()
+            .any(|w| w.contains("lockfile_fingerprint mismatch")));
     }
 }

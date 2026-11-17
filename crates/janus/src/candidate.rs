@@ -7,10 +7,14 @@
 
 use crate::{
     coherence::{CandidateComparisonManifest, ProtocolCandidate},
+    neural::{run_neural_bridge_in_memory, NeuralGeneratorConfig, NeuralModelType},
     software_identity, yaml_fingerprint, Error,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    path::PathBuf,
+};
 
 /// Module result alias using [`crate::Error`].
 pub type Result<T> = std::result::Result<T, Error>;
@@ -78,12 +82,44 @@ pub struct FittedModel {
     pub training_rows: Vec<Row>,
 }
 
+/// Per-seed sampled rows and per-variable sparse parent backoff counts.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BatchSampleResult {
+    pub draws: BTreeMap<u64, Vec<Row>>,
+    pub sparse_backoff_counts: BTreeMap<u64, BTreeMap<String, usize>>,
+}
+
 /// Unified in-memory cohort generator trait.
 ///
 /// Implementations must operate strictly in memory without performing any file I/O.
 pub trait CohortGenerator {
     fn fit(&self, training_rows: &[Row]) -> Result<FittedModel>;
     fn sample(&self, fitted: &FittedModel, count: usize, seed: u64) -> Result<Vec<Row>>;
+
+    fn sample_batch(
+        &self,
+        fitted: &FittedModel,
+        count: usize,
+        seeds: &[u64],
+    ) -> Result<BTreeMap<u64, Vec<Row>>> {
+        let mut out = BTreeMap::new();
+        for &seed in seeds {
+            out.insert(seed, self.sample(fitted, count, seed)?);
+        }
+        Ok(out)
+    }
+
+    fn sample_batch_with_backoffs(
+        &self,
+        fitted: &FittedModel,
+        count: usize,
+        seeds: &[u64],
+    ) -> Result<BatchSampleResult> {
+        Ok(BatchSampleResult {
+            draws: self.sample_batch(fitted, count, seeds)?,
+            sparse_backoff_counts: BTreeMap::new(),
+        })
+    }
 }
 
 fn default_schema_version() -> String {
@@ -359,6 +395,8 @@ pub struct CandidateSeedMetrics {
     pub joint_tvd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub utility_brier: Option<UtilityBrierSummary>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sparse_backoff_counts: BTreeMap<String, usize>,
 }
 
 /// Seed-aggregated summary for a single candidate across all configured seeds.
@@ -699,10 +737,23 @@ pub fn compare_candidates(
     for (idx, generator) in candidates.iter().enumerate() {
         let candidate_name = &config.candidate_names[idx];
         let fitted = generator.fit(training_rows)?;
+        let BatchSampleResult {
+            mut draws,
+            mut sparse_backoff_counts,
+        } = generator.sample_batch_with_backoffs(
+            &fitted,
+            config.sample_count_per_seed,
+            &config.seeds,
+        )?;
         let mut per_seed = Vec::with_capacity(config.seeds.len());
 
         for &seed in &config.seeds {
-            let sampled_rows = generator.sample(&fitted, config.sample_count_per_seed, seed)?;
+            let sampled_rows = draws.remove(&seed).ok_or_else(|| {
+                Error::Input(format!(
+                    "candidate '{candidate_name}' did not return sampled rows for seed {seed}"
+                ))
+            })?;
+            let backoff_counts = sparse_backoff_counts.remove(&seed).unwrap_or_default();
             if sampled_rows.len() != config.sample_count_per_seed {
                 return Err(Error::Input(format!(
                     "candidate '{candidate_name}' returned {} rows for seed {seed}, expected {}",
@@ -777,6 +828,7 @@ pub fn compare_candidates(
                 mean_pairwise_tvd,
                 joint_tvd,
                 utility_brier,
+                sparse_backoff_counts: backoff_counts,
             });
         }
 
@@ -843,27 +895,156 @@ fn sample_bounded_index(state: &mut u64, len: usize) -> usize {
     }
 }
 
-fn fit_dependency_structure(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BinnedLearningMode {
+    Forest,
+    GreedyDag,
+    InteractionDag,
+}
+
+fn build_binned_states(rows: &[Row], variables: &[String]) -> Vec<Vec<String>> {
+    if rows.is_empty() || variables.is_empty() {
+        return Vec::new();
+    }
+    let mut states = vec![vec![String::new(); variables.len()]; rows.len()];
+    for (col_idx, var_name) in variables.iter().enumerate() {
+        let mut all_non_missing_numeric = true;
+        let mut has_non_missing = false;
+        let mut numeric_values = Vec::new();
+        for row in rows {
+            let raw = row.get(var_name).unwrap_or("").trim();
+            if token_is_missing(raw) {
+                continue;
+            }
+            has_non_missing = true;
+            match raw.parse::<f64>() {
+                Ok(val) if val.is_finite() => numeric_values.push(val),
+                _ => {
+                    all_non_missing_numeric = false;
+                    break;
+                }
+            }
+        }
+        let is_numeric = has_non_missing && all_non_missing_numeric;
+        let cuts: Vec<f64> = if is_numeric {
+            numeric_values.sort_by(f64::total_cmp);
+            (1..4)
+                .map(|j| numeric_values[(numeric_values.len() - 1) * j / 4])
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for (row, state_row) in rows.iter().zip(states.iter_mut()) {
+            let raw = row.get(var_name).unwrap_or("").trim();
+            state_row[col_idx] = if token_is_missing(raw) {
+                "MISSING:NA".into()
+            } else if is_numeric {
+                let val = raw.parse::<f64>().expect("validated finite numeric token");
+                format!("BIN:{}", cuts.partition_point(|cut| val > *cut))
+            } else {
+                format!("OBS:{raw}")
+            };
+        }
+    }
+    states
+}
+
+fn find_second_parent<'s>(
+    states: &'s [Vec<String>],
+    child_counts: &BTreeMap<&'s str, usize>,
+    child: usize,
+    first_parent: usize,
+    n: f64,
+) -> Option<usize> {
+    let mut best_second: Option<(usize, f64)> = None;
+    for candidate in 0..child {
+        if candidate == first_parent {
+            continue;
+        }
+        let mut first_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut first_cand: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+        let mut first_child: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+        let mut joint: BTreeMap<(&str, &str, &str), usize> = BTreeMap::new();
+        let mut cand_states: BTreeSet<&str> = BTreeSet::new();
+        for row in states {
+            let a = row[first_parent].as_str();
+            let b = row[candidate].as_str();
+            let c = row[child].as_str();
+            *first_counts.entry(a).or_default() += 1;
+            *first_cand.entry((a, b)).or_default() += 1;
+            *first_child.entry((a, c)).or_default() += 1;
+            *joint.entry((a, b, c)).or_default() += 1;
+            cand_states.insert(b);
+        }
+        let cmi: f64 = joint
+            .iter()
+            .map(|(&(a, b, c), &count)| {
+                let k = count as f64;
+                (k / n)
+                    * (k * first_counts[a] as f64
+                        / (first_cand[&(a, b)] as f64 * first_child[&(a, c)] as f64))
+                        .ln()
+            })
+            .sum();
+        let df = (first_counts.len()
+            * cand_states.len().saturating_sub(1)
+            * child_counts.len().saturating_sub(1)) as f64;
+        let penalty = df * n.ln() / (2.0 * n);
+        let score = cmi - penalty;
+        if score > 1e-12 && best_second.is_none_or(|(_, best)| score > best + 1e-12) {
+            best_second = Some((candidate, score));
+        }
+    }
+    best_second.map(|(parent, _)| parent)
+}
+
+fn find_joint_parent_pair<'s>(
+    states: &'s [Vec<String>],
+    child_counts: &BTreeMap<&'s str, usize>,
+    child: usize,
+    n: f64,
+) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize, f64)> = None;
+    for a in 0..child {
+        for b in (a + 1)..child {
+            let mut ab: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+            let mut abc: BTreeMap<(&str, &str, &str), usize> = BTreeMap::new();
+            for row in states {
+                let x = row[a].as_str();
+                let y = row[b].as_str();
+                let z = row[child].as_str();
+                *ab.entry((x, y)).or_default() += 1;
+                *abc.entry((x, y, z)).or_default() += 1;
+            }
+            let joint_info: f64 = abc
+                .iter()
+                .map(|(&(x, y, z), &count)| {
+                    let k = count as f64;
+                    (k / n) * (k * n / (ab[&(x, y)] as f64 * child_counts[z] as f64)).ln()
+                })
+                .sum();
+            let df = (ab.len().saturating_sub(1) * child_counts.len().saturating_sub(1)) as f64;
+            let gain = joint_info - df * n.ln() / (2.0 * n);
+            if gain > 1e-12 && best.is_none_or(|(_, _, old_gain)| gain > old_gain + 1e-12) {
+                best = Some((a, b, gain));
+            }
+        }
+    }
+    best.map(|(a, b, _)| (a, b))
+}
+
+fn fit_binned_structure(
     training_rows: &[Row],
     variables: &[String],
-    max_parents: usize,
-    penalized: bool,
+    mode: BinnedLearningMode,
 ) -> Vec<Vec<usize>> {
-    let n = training_rows.len() as f64;
-    let states: Vec<Vec<String>> = training_rows
-        .iter()
-        .map(|row| {
-            variables
-                .iter()
-                .map(|v| canonical_state(row.get(v).unwrap_or("")))
-                .collect()
-        })
-        .collect();
-
+    let states = build_binned_states(training_rows, variables);
     let mut parents = vec![Vec::new(); variables.len()];
-    if states.is_empty() || max_parents == 0 {
+    if states.is_empty() {
         return parents;
     }
+    let n = states.len() as f64;
+    let penalized = mode != BinnedLearningMode::Forest;
 
     for child in 1..variables.len() {
         let mut child_counts: BTreeMap<&str, usize> = BTreeMap::new();
@@ -902,61 +1083,26 @@ fn fit_dependency_structure(
 
         if let Some((first_parent, _)) = best_first {
             parents[child].push(first_parent);
-            if max_parents >= 2 {
-                let mut best_second: Option<(usize, f64)> = None;
-                for candidate in 0..child {
-                    if candidate == first_parent {
-                        continue;
-                    }
-                    let mut first_counts: BTreeMap<&str, usize> = BTreeMap::new();
-                    let mut first_cand: BTreeMap<(&str, &str), usize> = BTreeMap::new();
-                    let mut first_child: BTreeMap<(&str, &str), usize> = BTreeMap::new();
-                    let mut joint: BTreeMap<(&str, &str, &str), usize> = BTreeMap::new();
-                    let mut cand_states: BTreeSet<&str> = BTreeSet::new();
-                    for row in &states {
-                        let a = row[first_parent].as_str();
-                        let b = row[candidate].as_str();
-                        let c = row[child].as_str();
-                        *first_counts.entry(a).or_default() += 1;
-                        *first_cand.entry((a, b)).or_default() += 1;
-                        *first_child.entry((a, c)).or_default() += 1;
-                        *joint.entry((a, b, c)).or_default() += 1;
-                        cand_states.insert(b);
-                    }
-                    let cmi: f64 = joint
-                        .iter()
-                        .map(|(&(a, b, c), &count)| {
-                            let k = count as f64;
-                            (k / n)
-                                * (k * first_counts[a] as f64
-                                    / (first_cand[&(a, b)] as f64 * first_child[&(a, c)] as f64))
-                                    .ln()
-                        })
-                        .sum();
-                    let penalty = if penalized {
-                        let df = (first_counts.len()
-                            * cand_states.len().saturating_sub(1)
-                            * child_counts.len().saturating_sub(1))
-                            as f64;
-                        df * n.ln() / (2.0 * n)
-                    } else {
-                        0.0
-                    };
-                    let score = cmi - penalty;
-                    if score > 1e-12 && best_second.is_none_or(|(_, best)| score > best + 1e-12) {
-                        best_second = Some((candidate, score));
-                    }
-                }
-                if let Some((second_parent, _)) = best_second {
+            if matches!(
+                mode,
+                BinnedLearningMode::GreedyDag | BinnedLearningMode::InteractionDag
+            ) {
+                if let Some(second_parent) =
+                    find_second_parent(&states, &child_counts, child, first_parent, n)
+                {
                     parents[child].push(second_parent);
                 }
+            }
+        } else if mode == BinnedLearningMode::InteractionDag {
+            if let Some((a, b)) = find_joint_parent_pair(&states, &child_counts, child, n) {
+                parents[child].extend([a, b]);
             }
         }
     }
     parents
 }
 
-fn sample_from_fitted(fitted: &FittedModel, count: usize, seed: u64) -> Result<Vec<Row>> {
+fn validate_fitted_for_sampling(fitted: &FittedModel, count: usize) -> Result<()> {
     if fitted.training_rows.is_empty() || fitted.variable_order.is_empty() {
         return Err(Error::Input(
             "cannot sample from an empty fitted model".into(),
@@ -967,6 +1113,33 @@ fn sample_from_fitted(fitted: &FittedModel, count: usize, seed: u64) -> Result<V
             "sample count must be between 1 and 1_000_000".into(),
         ));
     }
+    let train_vars = validate_cohort_rows(&fitted.training_rows, "training")?;
+    if train_vars != fitted.variable_order {
+        return Err(Error::Input(
+            "fitted model variable_order does not match training_rows schema".into(),
+        ));
+    }
+    if fitted.parent_indices.len() != fitted.variable_order.len() {
+        return Err(Error::Input(
+            "fitted model parent_indices length does not match variable_order".into(),
+        ));
+    }
+    for (col_idx, parents) in fitted.parent_indices.iter().enumerate() {
+        if parents.iter().any(|&p| p >= col_idx) {
+            return Err(Error::Input(format!(
+                "fitted model parent_indices for column {col_idx} must only reference earlier columns"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn sample_for_seed_with_states(
+    fitted: &FittedModel,
+    states: &[Vec<String>],
+    count: usize,
+    seed: u64,
+) -> (Vec<Row>, BTreeMap<String, usize>) {
     let mut state = seed;
     for byte in fitted.candidate_name.as_bytes() {
         state ^= u64::from(*byte);
@@ -974,78 +1147,278 @@ fn sample_from_fitted(fitted: &FittedModel, count: usize, seed: u64) -> Result<V
     }
 
     let mut out = Vec::with_capacity(count);
+    let mut backoff_counts: BTreeMap<String, usize> = BTreeMap::new();
     for _ in 0..count {
         let mut fields = BTreeMap::new();
-        let mut sampled_values: Vec<String> = Vec::with_capacity(fitted.variable_order.len());
+        let mut sampled_states: Vec<String> = Vec::with_capacity(fitted.variable_order.len());
         for (col_idx, var_name) in fitted.variable_order.iter().enumerate() {
             let parent_cols = &fitted.parent_indices[col_idx];
             let mut retained = parent_cols.len();
-            let matching_rows: Vec<&Row> = loop {
-                let found: Vec<&Row> = fitted
-                    .training_rows
+            let matching_indices: Vec<usize> = loop {
+                let found: Vec<usize> = states
                     .iter()
-                    .filter(|row| {
-                        parent_cols[..retained].iter().all(|&p_idx| {
-                            let p_name = &fitted.variable_order[p_idx];
-                            canonical_state(row.get(p_name).unwrap_or(""))
-                                == canonical_state(&sampled_values[p_idx])
-                        })
+                    .enumerate()
+                    .filter(|(_, row_states)| {
+                        parent_cols[..retained]
+                            .iter()
+                            .all(|&p_idx| row_states[p_idx] == sampled_states[p_idx])
                     })
+                    .map(|(row_idx, _)| row_idx)
                     .collect();
                 if !found.is_empty() || retained == 0 {
                     break found;
                 }
                 retained -= 1;
             };
-            let chosen = matching_rows[sample_bounded_index(&mut state, matching_rows.len())];
-            let value = chosen.get(var_name).unwrap_or("").to_owned();
-            sampled_values.push(value.clone());
-            fields.insert(var_name.clone(), value);
+            if retained < parent_cols.len() {
+                *backoff_counts.entry(var_name.clone()).or_default() += 1;
+            }
+            let selected_row_idx =
+                matching_indices[sample_bounded_index(&mut state, matching_indices.len())];
+            let raw_value = fitted.training_rows[selected_row_idx]
+                .get(var_name)
+                .unwrap_or("")
+                .to_owned();
+            sampled_states.push(states[selected_row_idx][col_idx].clone());
+            fields.insert(var_name.clone(), raw_value);
         }
         out.push(Row { fields });
     }
-    Ok(out)
+    (out, backoff_counts)
 }
 
-/// Single-parent ordered mutual-information forest baseline generator.
+fn sample_batch_from_fitted_with_backoffs(
+    fitted: &FittedModel,
+    count: usize,
+    seeds: &[u64],
+) -> Result<BatchSampleResult> {
+    validate_fitted_for_sampling(fitted, count)?;
+    let states = build_binned_states(&fitted.training_rows, &fitted.variable_order);
+    let mut draws = BTreeMap::new();
+    let mut sparse_backoff_counts = BTreeMap::new();
+    for &seed in seeds {
+        let (rows, backoffs) = sample_for_seed_with_states(fitted, &states, count, seed);
+        draws.insert(seed, rows);
+        if !backoffs.is_empty() {
+            sparse_backoff_counts.insert(seed, backoffs);
+        }
+    }
+    Ok(BatchSampleResult {
+        draws,
+        sparse_backoff_counts,
+    })
+}
+
+fn sample_from_fitted_with_backoffs(
+    fitted: &FittedModel,
+    count: usize,
+    seed: u64,
+) -> Result<(Vec<Row>, BTreeMap<String, usize>)> {
+    let mut batch = sample_batch_from_fitted_with_backoffs(fitted, count, &[seed])?;
+    let rows = batch.draws.remove(&seed).unwrap_or_default();
+    let backoffs = batch.sparse_backoff_counts.remove(&seed).unwrap_or_default();
+    Ok((rows, backoffs))
+}
+
+fn fit_binned_candidate(
+    training_rows: &[Row],
+    candidate_name: &str,
+    mode: BinnedLearningMode,
+) -> Result<FittedModel> {
+    let variable_order = validate_cohort_rows(training_rows, "training")?;
+    let parent_indices = fit_binned_structure(training_rows, &variable_order, mode);
+    Ok(FittedModel {
+        candidate_name: candidate_name.into(),
+        variable_order,
+        parent_indices,
+        training_rows: training_rows.to_vec(),
+    })
+}
+
+/// Single-parent ordered mutual-information binned forest baseline generator.
 #[derive(Debug, Clone, Default)]
 pub struct ForestCandidate;
 
 impl CohortGenerator for ForestCandidate {
     fn fit(&self, training_rows: &[Row]) -> Result<FittedModel> {
-        let variable_order = validate_cohort_rows(training_rows, "training")?;
-        let parent_indices = fit_dependency_structure(training_rows, &variable_order, 1, false);
-        Ok(FittedModel {
-            candidate_name: "forest".into(),
-            variable_order,
-            parent_indices,
-            training_rows: training_rows.to_vec(),
-        })
+        fit_binned_candidate(training_rows, "forest", BinnedLearningMode::Forest)
     }
 
     fn sample(&self, fitted: &FittedModel, count: usize, seed: u64) -> Result<Vec<Row>> {
-        sample_from_fitted(fitted, count, seed)
+        sample_from_fitted_with_backoffs(fitted, count, seed).map(|(rows, _)| rows)
+    }
+
+    fn sample_batch(
+        &self,
+        fitted: &FittedModel,
+        count: usize,
+        seeds: &[u64],
+    ) -> Result<BTreeMap<u64, Vec<Row>>> {
+        self.sample_batch_with_backoffs(fitted, count, seeds)
+            .map(|res| res.draws)
+    }
+
+    fn sample_batch_with_backoffs(
+        &self,
+        fitted: &FittedModel,
+        count: usize,
+        seeds: &[u64],
+    ) -> Result<BatchSampleResult> {
+        sample_batch_from_fitted_with_backoffs(fitted, count, seeds)
     }
 }
 
-/// Greedy two-parent penalized directed acyclic graph (DAG) baseline generator.
+/// Greedy two-parent penalized binned directed acyclic graph (DAG) baseline generator.
 #[derive(Debug, Clone, Default)]
 pub struct DagCandidate;
 
 impl CohortGenerator for DagCandidate {
     fn fit(&self, training_rows: &[Row]) -> Result<FittedModel> {
+        fit_binned_candidate(training_rows, "dag", BinnedLearningMode::GreedyDag)
+    }
+
+    fn sample(&self, fitted: &FittedModel, count: usize, seed: u64) -> Result<Vec<Row>> {
+        sample_from_fitted_with_backoffs(fitted, count, seed).map(|(rows, _)| rows)
+    }
+
+    fn sample_batch(
+        &self,
+        fitted: &FittedModel,
+        count: usize,
+        seeds: &[u64],
+    ) -> Result<BTreeMap<u64, Vec<Row>>> {
+        self.sample_batch_with_backoffs(fitted, count, seeds)
+            .map(|res| res.draws)
+    }
+
+    fn sample_batch_with_backoffs(
+        &self,
+        fitted: &FittedModel,
+        count: usize,
+        seeds: &[u64],
+    ) -> Result<BatchSampleResult> {
+        sample_batch_from_fitted_with_backoffs(fitted, count, seeds)
+    }
+}
+
+/// Two-parent penalized binned DAG generator with joint parent-pair interaction search.
+#[derive(Debug, Clone, Default)]
+pub struct InteractionDagCandidate;
+
+impl CohortGenerator for InteractionDagCandidate {
+    fn fit(&self, training_rows: &[Row]) -> Result<FittedModel> {
+        fit_binned_candidate(
+            training_rows,
+            "interaction_dag",
+            BinnedLearningMode::InteractionDag,
+        )
+    }
+
+    fn sample(&self, fitted: &FittedModel, count: usize, seed: u64) -> Result<Vec<Row>> {
+        sample_from_fitted_with_backoffs(fitted, count, seed).map(|(rows, _)| rows)
+    }
+
+    fn sample_batch(
+        &self,
+        fitted: &FittedModel,
+        count: usize,
+        seeds: &[u64],
+    ) -> Result<BTreeMap<u64, Vec<Row>>> {
+        self.sample_batch_with_backoffs(fitted, count, seeds)
+            .map(|res| res.draws)
+    }
+
+    fn sample_batch_with_backoffs(
+        &self,
+        fitted: &FittedModel,
+        count: usize,
+        seeds: &[u64],
+    ) -> Result<BatchSampleResult> {
+        sample_batch_from_fitted_with_backoffs(fitted, count, seeds)
+    }
+}
+
+/// Neural tabular cohort generator candidate backed by the in-memory Python CTGAN/TVAE bridge.
+#[derive(Debug, Clone, Default)]
+pub struct NeuralCandidate {
+    pub config: NeuralGeneratorConfig,
+    pub bridge_script: Option<PathBuf>,
+}
+
+impl CohortGenerator for NeuralCandidate {
+    fn fit(&self, training_rows: &[Row]) -> Result<FittedModel> {
         let variable_order = validate_cohort_rows(training_rows, "training")?;
-        let parent_indices = fit_dependency_structure(training_rows, &variable_order, 2, true);
+        self.config.validate()?;
+        if let Some(discrete) = &self.config.discrete_columns {
+            for col in discrete {
+                if !variable_order.contains(col) {
+                    return Err(Error::Input(format!(
+                        "neural discrete_columns entry '{col}' not found in training schema"
+                    )));
+                }
+            }
+        }
+        let candidate_name = match self.config.model_type {
+            NeuralModelType::Ctgan => "neural-ctgan",
+            NeuralModelType::Tvae => "neural-tvae",
+        }
+        .into();
         Ok(FittedModel {
-            candidate_name: "dag".into(),
+            candidate_name,
+            parent_indices: vec![Vec::new(); variable_order.len()],
             variable_order,
-            parent_indices,
             training_rows: training_rows.to_vec(),
         })
     }
 
     fn sample(&self, fitted: &FittedModel, count: usize, seed: u64) -> Result<Vec<Row>> {
-        sample_from_fitted(fitted, count, seed)
+        let mut draws = self.sample_batch(fitted, count, &[seed])?;
+        draws.remove(&seed).ok_or_else(|| {
+            Error::Input(format!(
+                "neural candidate did not return sampled rows for seed {seed}"
+            ))
+        })
+    }
+
+    fn sample_batch(
+        &self,
+        fitted: &FittedModel,
+        count: usize,
+        seeds: &[u64],
+    ) -> Result<BTreeMap<u64, Vec<Row>>> {
+        if fitted.training_rows.is_empty() || fitted.variable_order.is_empty() {
+            return Err(Error::Input(
+                "cannot sample from an empty fitted model".into(),
+            ));
+        }
+        if count == 0 || count > 1_000_000 {
+            return Err(Error::Input(
+                "sample count must be between 1 and 1_000_000".into(),
+            ));
+        }
+        if seeds.is_empty() {
+            return Err(Error::Input("sample seeds must not be empty".into()));
+        }
+        let train_vars = validate_cohort_rows(&fitted.training_rows, "training")?;
+        if train_vars != fitted.variable_order {
+            return Err(Error::Input(
+                "fitted model variable_order does not match training_rows schema".into(),
+            ));
+        }
+
+        let mut cfg = self.config.clone();
+        cfg.n_samples = count;
+        cfg.fit_seed = Some(self.config.fit_seed.unwrap_or(self.config.seed));
+        cfg.sample_seeds = Some(seeds.to_vec());
+        cfg.validate()?;
+
+        let (_, draws) = run_neural_bridge_in_memory(
+            &fitted.training_rows,
+            &cfg,
+            seeds,
+            self.bridge_script.as_deref(),
+        )?;
+        Ok(draws)
     }
 }
 
@@ -1232,5 +1605,359 @@ mod tests {
             predictor_available_before_target: true,
         });
         assert!(compare_candidates(&training_rows, &reference_rows, &candidates, &config).is_err());
+    }
+
+    #[test]
+    fn binned_numeric_forest_and_dag_learn_quantile_dependencies_and_preserve_raw_values() {
+        let mut rows = Vec::with_capacity(100);
+        for i in 0..100usize {
+            let a_num = if i.is_multiple_of(20) {
+                "NA".to_string()
+            } else if i % 20 == 5 {
+                "".to_string()
+            } else if i % 20 == 10 {
+                "na".to_string()
+            } else {
+                format!("{:.2}", 1.5 + i as f64)
+            };
+            let b_num = if i.is_multiple_of(20) {
+                "NA".to_string()
+            } else {
+                format!("{:.2}", 10.0 + (i as f64) * 2.0)
+            };
+            rows.push(Row::from_pairs([
+                ("a_num", a_num.as_str()),
+                ("b_num", b_num.as_str()),
+            ]));
+        }
+
+        let forest = ForestCandidate;
+        let dag = DagCandidate;
+        let forest_fit = forest.fit(&rows).unwrap();
+        let dag_fit = dag.fit(&rows).unwrap();
+
+        assert_eq!(forest_fit.variable_order, vec!["a_num", "b_num"]);
+        assert_eq!(forest_fit.parent_indices, vec![vec![], vec![0]]);
+        assert_eq!(dag_fit.parent_indices, vec![vec![], vec![0]]);
+
+        let raw_a_values: HashSet<&str> = rows.iter().map(|r| r.get("a_num").unwrap()).collect();
+        let raw_b_values: HashSet<&str> = rows.iter().map(|r| r.get("b_num").unwrap()).collect();
+        assert!(!raw_b_values.contains("0"));
+        assert!(!raw_b_values.contains("0.0"));
+
+        let exact_pairs: HashSet<(&str, &str)> = rows
+            .iter()
+            .map(|r| (r.get("a_num").unwrap(), r.get("b_num").unwrap()))
+            .collect();
+
+        let sampled = dag.sample(&dag_fit, 300, 41).unwrap();
+        assert_eq!(sampled.len(), 300);
+
+        let mut saw_missing_na = false;
+        let mut saw_missing_blank = false;
+        let mut saw_missing_lowercase_na = false;
+        let mut saw_within_bin_recombination = false;
+
+        for row in &sampled {
+            let a = row.get("a_num").unwrap();
+            let b = row.get("b_num").unwrap();
+            assert!(raw_a_values.contains(a));
+            assert!(raw_b_values.contains(b));
+            if a == "NA" {
+                saw_missing_na = true;
+            } else if a.is_empty() {
+                saw_missing_blank = true;
+            } else if a == "na" {
+                saw_missing_lowercase_na = true;
+            }
+            if !exact_pairs.contains(&(a, b)) {
+                saw_within_bin_recombination = true;
+            }
+        }
+        assert!(saw_missing_na);
+        assert!(saw_missing_blank);
+        assert!(saw_missing_lowercase_na);
+        assert!(saw_within_bin_recombination);
+    }
+
+    #[test]
+    fn interaction_dag_learns_xor_and_tracks_sparse_backoff_counts() {
+        let mut xor_rows = Vec::with_capacity(400);
+        let mut independent_rows = Vec::with_capacity(800);
+        for _ in 0..100 {
+            for a in 0..2 {
+                for b in 0..2 {
+                    let c = a ^ b;
+                    xor_rows.push(Row::from_pairs([
+                        ("a", a.to_string()),
+                        ("b", b.to_string()),
+                        ("c", c.to_string()),
+                    ]));
+                    for ind_c in 0..2 {
+                        independent_rows.push(Row::from_pairs([
+                            ("a", a.to_string()),
+                            ("b", b.to_string()),
+                            ("c", ind_c.to_string()),
+                        ]));
+                    }
+                }
+            }
+        }
+
+        let dag = DagCandidate;
+        let interaction = InteractionDagCandidate;
+
+        let dag_xor_fit = dag.fit(&xor_rows).unwrap();
+        assert!(dag_xor_fit.parent_indices[2].is_empty());
+
+        let interaction_xor_fit = interaction.fit(&xor_rows).unwrap();
+        assert_eq!(interaction_xor_fit.parent_indices[2], vec![0, 1]);
+
+        let xor_batch = interaction
+            .sample_batch_with_backoffs(&interaction_xor_fit, 200, &[41, 42])
+            .unwrap();
+        assert!(xor_batch.sparse_backoff_counts.is_empty());
+        for row in &xor_batch.draws[&41] {
+            let a = row.get("a").unwrap();
+            let b = row.get("b").unwrap();
+            let c = row.get("c").unwrap();
+            assert_eq!(c, if a == b { "0" } else { "1" });
+        }
+
+        let independent_fit = interaction.fit(&independent_rows).unwrap();
+        assert!(independent_fit.parent_indices[2].is_empty());
+
+        // Direct sparse backoff verification when a parent pair combination is unsupported.
+        let sparse_model = FittedModel {
+            candidate_name: "interaction_dag".into(),
+            variable_order: vec!["a".into(), "b".into(), "c".into()],
+            parent_indices: vec![vec![], vec![], vec![0, 1]],
+            training_rows: vec![
+                Row::from_pairs([("a", "0"), ("b", "0"), ("c", "0")]),
+                Row::from_pairs([("a", "1"), ("b", "1"), ("c", "1")]),
+            ],
+        };
+        let sparse_res = interaction
+            .sample_batch_with_backoffs(&sparse_model, 200, &[7, 11])
+            .unwrap();
+        assert!(sparse_res.sparse_backoff_counts[&7].get("c").copied().unwrap_or(0) > 0);
+        for row in &sparse_res.draws[&7] {
+            assert_eq!(row.get("c"), row.get("a"));
+        }
+
+        // End-to-end sparse backoff inside compare_candidates (4x4 grid missing (3, 3)).
+        let mut hole_rows = Vec::with_capacity(120);
+        for _ in 0..8 {
+            for a in 0..4 {
+                for b in 0..4 {
+                    if a == 3 && b == 3 {
+                        continue;
+                    }
+                    let c = usize::from((a >= 2) ^ (b >= 2));
+                    hole_rows.push(Row::from_pairs([
+                        ("a", a.to_string()),
+                        ("b", b.to_string()),
+                        ("c", c.to_string()),
+                    ]));
+                }
+            }
+        }
+        let hole_dag_fit = dag.fit(&hole_rows).unwrap();
+        assert!(hole_dag_fit.parent_indices[2].is_empty());
+        let hole_int_fit = interaction.fit(&hole_rows).unwrap();
+        assert_eq!(hole_int_fit.parent_indices[1], Vec::<usize>::new());
+        assert_eq!(hole_int_fit.parent_indices[2], vec![0, 1]);
+
+        let hole_cfg = CandidateComparisonConfig {
+            schema_version: "1".into(),
+            protocol_id: "fictional-xor-sparse-backoff-v1".into(),
+            contract_id: "fictional-coherence-v1".into(),
+            preprocessing: "shared_in_memory_split_and_schema".into(),
+            candidate_status: "baseline".into(),
+            populations: vec!["fictional_train".into(), "fictional_ref".into()],
+            candidate_names: vec!["dag".into(), "interaction_dag".into()],
+            split_fingerprint: "fnv1a64-split:fictional-hole".into(),
+            sample_count_per_seed: 400,
+            seeds: vec![101, 202],
+            metrics: CandidateMetricsConfig {
+                marginal_tvd: true,
+                pairwise_tvd: true,
+                joint_tvd: true,
+                utility_brier: None,
+            },
+        };
+        let hole_candidates: Vec<&dyn CohortGenerator> = vec![&dag, &interaction];
+        let hole_report =
+            compare_candidates(&hole_rows, &hole_rows, &hole_candidates, &hole_cfg).unwrap();
+        hole_report.validate().unwrap();
+        assert!(hole_report.candidate_summaries[0]
+            .per_seed
+            .iter()
+            .all(|s| s.sparse_backoff_counts.is_empty()));
+        assert!(hole_report.candidate_summaries[1]
+            .per_seed
+            .iter()
+            .all(|s| s.sparse_backoff_counts.get("c").copied().unwrap_or(0) > 0));
+    }
+
+    #[test]
+    fn neural_candidate_in_compare_candidates_deterministic_and_no_disk_io() {
+        let mut training_rows = Vec::with_capacity(20);
+        let mut reference_rows = Vec::with_capacity(20);
+        for i in 0..20 {
+            let make_row = |idx: usize, shift: usize| {
+                let age = if idx.is_multiple_of(5) {
+                    "NA".to_string()
+                } else {
+                    (30 + (idx + shift) % 15).to_string()
+                };
+                let group = if idx.is_multiple_of(4) {
+                    "".to_string()
+                } else if (idx + shift).is_multiple_of(2) {
+                    "control".to_string()
+                } else {
+                    "active".to_string()
+                };
+                let score = if idx.is_multiple_of(6) {
+                    "na".to_string()
+                } else {
+                    format!("{:.2}", 1.5 + ((idx + shift) % 7) as f64 * 0.5)
+                };
+                let outcome = if idx.is_multiple_of(7) {
+                    "NA".to_string()
+                } else if (idx + shift).is_multiple_of(2) {
+                    "yes".to_string()
+                } else {
+                    "no".to_string()
+                };
+                Row::from_pairs([
+                    ("age", age.as_str()),
+                    ("group", group.as_str()),
+                    ("score", score.as_str()),
+                    ("outcome", outcome.as_str()),
+                ])
+            };
+            training_rows.push(make_row(i, 0));
+            reference_rows.push(make_row(i, 1));
+        }
+
+        let forest = ForestCandidate;
+        let dag = DagCandidate;
+        let neural = NeuralCandidate {
+            config: NeuralGeneratorConfig {
+                model_type: NeuralModelType::Ctgan,
+                epochs: 2,
+                batch_size: 10,
+                pac: Some(2),
+                embedding_dim: 8,
+                generator_dim: Some(vec![16, 16]),
+                discriminator_dim: Some(vec![16, 16]),
+                seed: 42,
+                fit_seed: Some(77),
+                ..Default::default()
+            },
+            bridge_script: None,
+        };
+
+        let empty_rows: Vec<Row> = Vec::new();
+        assert!(neural.fit(&empty_rows).is_err());
+
+        let fitted_ctgan = neural.fit(&training_rows).unwrap();
+        assert_eq!(fitted_ctgan.candidate_name, "neural-ctgan");
+        assert_eq!(fitted_ctgan.parent_indices, vec![Vec::<usize>::new(); 4]);
+        assert!(neural.sample(&fitted_ctgan, 0, 101).is_err());
+        assert!(neural.sample_batch(&fitted_ctgan, 5, &[]).is_err());
+
+        let tvae = NeuralCandidate {
+            config: NeuralGeneratorConfig {
+                model_type: NeuralModelType::Tvae,
+                epochs: 2,
+                batch_size: 10,
+                ..Default::default()
+            },
+            bridge_script: None,
+        };
+        assert_eq!(tvae.fit(&training_rows).unwrap().candidate_name, "neural-tvae");
+
+        let config = CandidateComparisonConfig {
+            schema_version: "1".into(),
+            protocol_id: "fictional-forest-dag-neural-v1".into(),
+            contract_id: "fictional-coherence-v1".into(),
+            preprocessing: "fictional_shared_split_missing_preserved".into(),
+            candidate_status: "exploratory".into(),
+            populations: vec![
+                "fictional_training_20".into(),
+                "fictional_reference_20".into(),
+                "fictional_synthetic_20".into(),
+            ],
+            candidate_names: vec!["forest".into(), "dag".into(), "neural-ctgan".into()],
+            split_fingerprint: "fnv1a64-split:fictional-20-row-neural-split".into(),
+            sample_count_per_seed: 20,
+            seeds: vec![101, 202],
+            metrics: CandidateMetricsConfig {
+                marginal_tvd: true,
+                pairwise_tvd: true,
+                joint_tvd: true,
+                utility_brier: Some(UtilityBrierConfig {
+                    task_name: "fictional_group_outcome".into(),
+                    predictor: "group".into(),
+                    additional_predictors: vec![],
+                    target: "outcome".into(),
+                    positive_values: vec!["yes".into()],
+                    negative_values: vec!["no".into()],
+                    alpha: 1.0,
+                    predictor_available_before_target: true,
+                }),
+            },
+        };
+
+        let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace_dir = crate_dir.join("../..");
+        let snapshot_dir = |dir: &std::path::Path| -> BTreeSet<std::ffi::OsString> {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(|entry| {
+                    let name = entry.ok()?.file_name();
+                    (name != "target").then_some(name)
+                })
+                .collect()
+        };
+        let before_crate = snapshot_dir(crate_dir);
+        let before_workspace = snapshot_dir(&workspace_dir);
+
+        let candidates: Vec<&dyn CohortGenerator> = vec![&forest, &dag, &neural];
+        let report_a =
+            compare_candidates(&training_rows, &reference_rows, &candidates, &config).unwrap();
+        let report_b =
+            compare_candidates(&training_rows, &reference_rows, &candidates, &config).unwrap();
+
+        assert_eq!(snapshot_dir(crate_dir), before_crate);
+        assert_eq!(snapshot_dir(&workspace_dir), before_workspace);
+        for artifact in [
+            "samples.csv",
+            "model.pkl",
+            "manifest.json",
+            "neural_manifest.json",
+            "config.json",
+        ] {
+            assert!(!crate_dir.join(artifact).exists());
+            assert!(!workspace_dir.join(artifact).exists());
+        }
+
+        assert_eq!(report_a, report_b);
+        report_a.manifest.validate().unwrap();
+        report_a.validate().unwrap();
+        assert_eq!(report_a.candidate_summaries.len(), 3);
+
+        for summary in &report_a.candidate_summaries {
+            assert_eq!(summary.per_seed.len(), 2);
+            assert!(summary.mean_marginal_tvd.is_some());
+            assert!(summary.mean_pairwise_tvd.is_some());
+            assert!(summary.mean_joint_tvd.is_some());
+            for seed_metric in &summary.per_seed {
+                assert_eq!(seed_metric.denominators, report_a.denominators);
+                assert!(seed_metric.utility_brier.is_some());
+            }
+        }
     }
 }

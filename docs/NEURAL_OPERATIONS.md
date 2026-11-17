@@ -49,12 +49,27 @@ For the experimental neural candidate:
 - **Empirical-frequency**: Use only for bounded diagnostics when comparing conditioning behavior. Keep fit and sample policies aligned, and record the active policy alongside seeds and environment metadata in aggregate reports.
 - Do not treat changes in conditioning, ordinal encoding, or softmax decoding as clinical validation.
 
-## Known Limitation: Aggregate-Only Violation for Restricted Sources
+## In-Memory Neural IPC and Aggregate-Only Flows (Phase 5)
 
-`run_neural_bridge` (`crates/janus/src/neural.rs:273-315`) writes `config.json`, `samples.csv`, `model.pkl`, and `neural_manifest.json` into `work_dir` (`crates/janus/src/neural.rs:290-293`).
+Phase 5 adds a strictly in-memory JSON-over-stdio protocol (`scripts/neural_bridge.py --stdio`, invoked by `crates/janus/src/neural.rs::run_neural_bridge_in_memory`) for restricted-source and multi-candidate workflows:
 
-- **Limitation**: Writing `samples.csv` (synthetic patient rows) and `model.pkl` (fitted model) to disk violates aggregate-only data-use terms for restricted sources (such as EARLYDRAIN, where patient rows, synthetic rows, and fitted models must remain in memory).
-- **Status**: Planned for **Phase 5 refactor** to support in-memory streaming/IPC without writing `samples.csv` or `model.pkl` to disk. Until then, do not run `run_neural_bridge` on restricted-source data outside explicitly permitted local directories.
+- **Zero patient/weight disk I/O**: Training rows (`Row`), sampled draws across `sample_seeds`, and fitted model weights stay strictly in memory across the Rust–Python stdio boundary; neither `samples.csv` nor `model.pkl` is written to disk.
+- **Aggregate-only CLI generation (`--in-memory-aggregate`)**:
+  ```bash
+  janus-cli generate <study.yaml> <neural_config.json> <output_dir> \
+    --generator neural-ctgan --training-data <train.csv> --in-memory-aggregate
+  ```
+  Writes only `study.yaml`, `config.json`, `aggregate_summary.json` (observed/missing counts per variable and seed), and `manifest.json` (`NeuralGeneratorManifest`).
+- **Unified candidate comparison (`compare-candidates`)**:
+  ```bash
+  janus-cli compare-candidates --config <comparison.yaml> \
+    --training <train.csv> --reference <ref.csv> \
+    --neural-config <neural_config.json> --output <output_dir>
+  ```
+  Evaluates configured candidates (`ForestCandidate`, `DagCandidate`, `InteractionDagCandidate`, and `NeuralCandidate` in `crates/janus/src/candidate.rs`) under identical splits, seeds, sample counts, and denominators, plus multi-seed in-memory forensic evaluation (`orchestrate_forensic_suite`), writing only `comparison_manifest.json` and `forensic_manifests.json`.
+- **Standard fictional disk mode**: Running `janus-cli generate --generator neural-ctgan` *without* `--in-memory-aggregate` writes `samples.csv`, `model.pkl`, `neural_manifest.json`, `config.json`, `study.yaml`, `manifest.json`, and (when `samples.csv` matches the `Study` schema) `fixture.yaml` + `fixture_fingerprint` for `janus-cli evaluate --synthetic-manifest`. Use standard mode only on fictional or explicitly permitted local directories, never on aggregate-only restricted sources.
+- **Reproducibility auditing**: `janus-cli audit-reproducibility` verifies `manifest.json` against both `fnv1a64-yaml` and `sha256` `Cargo.lock` fingerprints alongside OS/architecture metadata and optional split fingerprints.
+- **Bounded scope**: `experimental/neural/` remains untouched. Passing in-memory neural IPC, candidate comparison, or reproducibility audits does not establish clinical plausibility, independent validation, causality, privacy safety, or GPU reproducibility.
 
 ## Troubleshooting
 

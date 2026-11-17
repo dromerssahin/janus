@@ -4474,27 +4474,270 @@ pub fn export_mapped_csv(
 }
 
 /// Numeric feature matrix extracted from a CSV or Parquet dataset.
+/// Missing or NaN cells are preserved explicitly as `None` (never imputed to `0.0`).
 #[derive(Debug, Clone)]
 pub struct NumericTable {
     pub columns: Vec<String>,
-    pub data: ndarray::Array2<f64>,
+    pub data: ndarray::Array2<Option<f64>>,
 }
 
-/// Load numeric columns from a CSV or Parquet file into an `Array2<f64>`.
+impl NumericTable {
+    pub fn nrows(&self) -> usize {
+        self.data.nrows()
+    }
+
+    pub fn ncols(&self) -> usize {
+        self.data.ncols()
+    }
+
+    /// Return observed finite `Some(v)` values in column `col_idx` without imputation.
+    pub fn observed_column(&self, col_idx: usize) -> Vec<f64> {
+        self.data
+            .column(col_idx)
+            .iter()
+            .filter_map(|cell| cell.filter(|v| v.is_finite()))
+            .collect()
+    }
+
+    /// Count missing (`None` or non-finite) cells in column `col_idx`.
+    pub fn missing_count(&self, col_idx: usize) -> usize {
+        self.data
+            .column(col_idx)
+            .iter()
+            .filter(|cell| !matches!(cell, Some(v) if v.is_finite()))
+            .count()
+    }
+
+    /// Standardize numeric columns using observed `real` statistics and append explicit
+    /// `is_missing` indicator columns whenever either `real` or `synthetic` has missing values.
+    pub fn build_standardized_features_with_indicators(
+        real: &NumericTable,
+        synthetic: &NumericTable,
+    ) -> Result<(ndarray::Array2<f64>, ndarray::Array2<f64>), Box<dyn Error>> {
+        if real.columns.is_empty() || real.columns != synthetic.columns {
+            return Err(crate::Error::Input(
+                "standardized feature construction requires non-empty matching columns".into(),
+            )
+            .into());
+        }
+        if real.data.ncols() != real.columns.len()
+            || synthetic.data.ncols() != synthetic.columns.len()
+        {
+            return Err(crate::Error::Input(
+                "NumericTable column metadata does not match matrix width".into(),
+            )
+            .into());
+        }
+        if real.nrows() == 0 || synthetic.nrows() == 0 {
+            return Err(crate::Error::Input(
+                "standardized feature construction requires non-empty real and synthetic tables"
+                    .into(),
+            )
+            .into());
+        }
+
+        let n_cols = real.ncols();
+        let mut means = Vec::with_capacity(n_cols);
+        let mut stds = Vec::with_capacity(n_cols);
+        let mut missing_indicator_cols = Vec::new();
+
+        for j in 0..n_cols {
+            let observed = real.observed_column(j);
+            let (mean, std) = if observed.is_empty() {
+                (0.0, 1.0)
+            } else {
+                let n = observed.len() as f64;
+                let mean = observed.iter().sum::<f64>() / n;
+                let var = observed.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n;
+                let s = var.sqrt();
+                (mean, if s > 1e-9 { s } else { 1.0 })
+            };
+            means.push(mean);
+            stds.push(std);
+
+            if real.missing_count(j) > 0 || synthetic.missing_count(j) > 0 {
+                missing_indicator_cols.push(j);
+            }
+        }
+
+        let out_ncols = n_cols + missing_indicator_cols.len();
+        let encode = |table: &NumericTable| -> Result<ndarray::Array2<f64>, Box<dyn Error>> {
+            let nrows = table.nrows();
+            let mut flat = Vec::with_capacity(nrows * out_ncols);
+            for i in 0..nrows {
+                for j in 0..n_cols {
+                    let standardized = match table.data[[i, j]] {
+                        Some(v) if v.is_finite() => (v - means[j]) / stds[j],
+                        _ => 0.0,
+                    };
+                    flat.push(standardized);
+                }
+                for &j in &missing_indicator_cols {
+                    let is_missing = match table.data[[i, j]] {
+                        Some(v) if v.is_finite() => 0.0,
+                        _ => 1.0,
+                    };
+                    flat.push(is_missing);
+                }
+            }
+            Ok(ndarray::Array2::from_shape_vec((nrows, out_ncols), flat)?)
+        };
+
+        Ok((encode(real)?, encode(synthetic)?))
+    }
+}
+
+/// Load numeric columns from a CSV or Parquet file into an `Array2<Option<f64>>`.
 pub fn load_numeric_table(path: &Path) -> Result<NumericTable, Box<dyn Error>> {
     if !path.exists() {
         return Err(format!("dataset file not found: {}", path.display()).into());
     }
-    if path.extension().is_some_and(|ext| ext == "parquet") {
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("parquet"))
+    {
         load_numeric_parquet(path)
     } else {
         load_numeric_csv(path)
     }
 }
 
+/// Load all columns (numeric and categorical/string/boolean) from a CSV or Parquet file into
+/// an in-memory [`crate::forensic_workflow::ForensicCohort`] while preserving missing values as
+/// `None` (never `0.0`).
+pub fn load_forensic_cohort(
+    path: &Path,
+    cohort_id: &str,
+) -> Result<crate::forensic_workflow::ForensicCohort, Box<dyn Error>> {
+    if cohort_id.trim().is_empty() {
+        return Err(crate::Error::Input("forensic cohort_id must not be empty".into()).into());
+    }
+    if !path.exists() {
+        return Err(format!("dataset file not found: {}", path.display()).into());
+    }
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("parquet"))
+    {
+        load_forensic_parquet(path, cohort_id)
+    } else {
+        load_forensic_csv(path, cohort_id)
+    }
+}
+
 fn is_missing_cell(raw: &str) -> bool {
     let trimmed = raw.trim();
     trimmed.is_empty() || trimmed.eq_ignore_ascii_case("na") || trimmed.eq_ignore_ascii_case("nan")
+}
+
+fn is_numeric_arrow_type(dt: &arrow_schema::DataType) -> bool {
+    use arrow_schema::DataType;
+    matches!(
+        dt,
+        DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Float32
+            | DataType::Float64
+    )
+}
+
+fn append_parquet_numeric_column(
+    arr: &dyn arrow_array::Array,
+    col_name: &str,
+    path: &Path,
+    dst: &mut Vec<Option<f64>>,
+) -> Result<(), Box<dyn Error>> {
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::{
+        Float32Type, Float64Type, Int16Type, Int32Type, Int64Type, Int8Type, UInt16Type,
+        UInt32Type, UInt64Type, UInt8Type,
+    };
+    use arrow_array::Array;
+    use arrow_schema::DataType;
+
+    macro_rules! push_ints {
+        ($ty:ty) => {{
+            let a = arr.as_primitive::<$ty>();
+            for i in 0..arr.len() {
+                dst.push(if a.is_null(i) {
+                    None
+                } else {
+                    Some(a.value(i) as f64)
+                });
+            }
+        }};
+    }
+
+    match arr.data_type() {
+        DataType::Int8 => push_ints!(Int8Type),
+        DataType::Int16 => push_ints!(Int16Type),
+        DataType::Int32 => push_ints!(Int32Type),
+        DataType::Int64 => push_ints!(Int64Type),
+        DataType::UInt8 => push_ints!(UInt8Type),
+        DataType::UInt16 => push_ints!(UInt16Type),
+        DataType::UInt32 => push_ints!(UInt32Type),
+        DataType::UInt64 => push_ints!(UInt64Type),
+        DataType::Float32 => {
+            let a = arr.as_primitive::<Float32Type>();
+            for i in 0..arr.len() {
+                if a.is_null(i) {
+                    dst.push(None);
+                } else {
+                    let v = a.value(i) as f64;
+                    if v.is_nan() {
+                        dst.push(None);
+                    } else if v.is_infinite() {
+                        return Err(format!(
+                            "infinite float value in Parquet column '{}' of {}",
+                            col_name,
+                            path.display()
+                        )
+                        .into());
+                    } else {
+                        dst.push(Some(v));
+                    }
+                }
+            }
+        }
+        DataType::Float64 => {
+            let a = arr.as_primitive::<Float64Type>();
+            for i in 0..arr.len() {
+                if a.is_null(i) {
+                    dst.push(None);
+                } else {
+                    let v = a.value(i);
+                    if v.is_nan() {
+                        dst.push(None);
+                    } else if v.is_infinite() {
+                        return Err(format!(
+                            "infinite float value in Parquet column '{}' of {}",
+                            col_name,
+                            path.display()
+                        )
+                        .into());
+                    } else {
+                        dst.push(Some(v));
+                    }
+                }
+            }
+        }
+        other => {
+            return Err(format!(
+                "unsupported numeric Arrow type {:?} for column '{}' in {}",
+                other,
+                col_name,
+                path.display()
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 fn load_numeric_csv(path: &Path) -> Result<NumericTable, Box<dyn Error>> {
@@ -4517,7 +4760,7 @@ fn load_numeric_csv(path: &Path) -> Result<NumericTable, Box<dyn Error>> {
     }
     let nrows = rows.len();
     let mut numeric_cols = Vec::new();
-    let mut col_values: Vec<Vec<f64>> = Vec::new();
+    let mut col_values: Vec<Vec<Option<f64>>> = Vec::new();
 
     for (col_idx, header) in headers.iter().enumerate() {
         let mut parsed = Vec::with_capacity(nrows);
@@ -4526,11 +4769,11 @@ fn load_numeric_csv(path: &Path) -> Result<NumericTable, Box<dyn Error>> {
         for row in &rows {
             let raw = row.get(col_idx).map(String::as_str).unwrap_or("");
             if is_missing_cell(raw) {
-                parsed.push(0.0);
+                parsed.push(None);
             } else if let Ok(v) = raw.trim().parse::<f64>() {
                 if v.is_finite() {
                     has_non_missing = true;
-                    parsed.push(v);
+                    parsed.push(Some(v));
                 } else {
                     all_numeric = false;
                     break;
@@ -4549,7 +4792,7 @@ fn load_numeric_csv(path: &Path) -> Result<NumericTable, Box<dyn Error>> {
     if numeric_cols.is_empty() {
         return Err(format!("no numeric columns found in {}", path.display()).into());
     }
-    let mut data = ndarray::Array2::<f64>::zeros((nrows, numeric_cols.len()));
+    let mut data = ndarray::Array2::<Option<f64>>::from_elem((nrows, numeric_cols.len()), None);
     for (j, col) in col_values.iter().enumerate() {
         for (i, &val) in col.iter().enumerate() {
             data[[i, j]] = val;
@@ -4562,13 +4805,6 @@ fn load_numeric_csv(path: &Path) -> Result<NumericTable, Box<dyn Error>> {
 }
 
 fn load_numeric_parquet(path: &Path) -> Result<NumericTable, Box<dyn Error>> {
-    use arrow_array::cast::AsArray;
-    use arrow_array::types::{
-        Float32Type, Float64Type, Int16Type, Int32Type, Int64Type, Int8Type, UInt16Type,
-        UInt32Type, UInt64Type, UInt8Type,
-    };
-    use arrow_array::Array;
-    use arrow_schema::DataType;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
     let file = std::fs::File::open(path)?;
@@ -4580,21 +4816,7 @@ fn load_numeric_parquet(path: &Path) -> Result<NumericTable, Box<dyn Error>> {
         .fields()
         .iter()
         .enumerate()
-        .filter(|(_, f)| {
-            matches!(
-                f.data_type(),
-                DataType::Int8
-                    | DataType::Int16
-                    | DataType::Int32
-                    | DataType::Int64
-                    | DataType::UInt8
-                    | DataType::UInt16
-                    | DataType::UInt32
-                    | DataType::UInt64
-                    | DataType::Float32
-                    | DataType::Float64
-            )
-        })
+        .filter(|(_, f)| is_numeric_arrow_type(f.data_type()))
         .map(|(idx, f)| (idx, f.name().clone()))
         .collect();
 
@@ -4602,81 +4824,15 @@ fn load_numeric_parquet(path: &Path) -> Result<NumericTable, Box<dyn Error>> {
         return Err(format!("no numeric columns found in {}", path.display()).into());
     }
 
-    let mut col_values: Vec<Vec<f64>> = vec![Vec::new(); numeric_indices.len()];
+    let mut col_values: Vec<Vec<Option<f64>>> = vec![Vec::new(); numeric_indices.len()];
     let mut total_rows = 0usize;
 
     for batch in reader {
         let batch = batch?;
-        let n = batch.num_rows();
-        total_rows += n;
-        for (out_j, (col_idx, _)) in numeric_indices.iter().enumerate() {
+        total_rows += batch.num_rows();
+        for (out_j, (col_idx, col_name)) in numeric_indices.iter().enumerate() {
             let arr = batch.column(*col_idx);
-            let dst = &mut col_values[out_j];
-            match arr.data_type() {
-                DataType::Int8 => {
-                    let a = arr.as_primitive::<Int8Type>();
-                    for i in 0..n {
-                        dst.push(if a.is_null(i) { 0.0 } else { a.value(i) as f64 });
-                    }
-                }
-                DataType::Int16 => {
-                    let a = arr.as_primitive::<Int16Type>();
-                    for i in 0..n {
-                        dst.push(if a.is_null(i) { 0.0 } else { a.value(i) as f64 });
-                    }
-                }
-                DataType::Int32 => {
-                    let a = arr.as_primitive::<Int32Type>();
-                    for i in 0..n {
-                        dst.push(if a.is_null(i) { 0.0 } else { a.value(i) as f64 });
-                    }
-                }
-                DataType::Int64 => {
-                    let a = arr.as_primitive::<Int64Type>();
-                    for i in 0..n {
-                        dst.push(if a.is_null(i) { 0.0 } else { a.value(i) as f64 });
-                    }
-                }
-                DataType::UInt8 => {
-                    let a = arr.as_primitive::<UInt8Type>();
-                    for i in 0..n {
-                        dst.push(if a.is_null(i) { 0.0 } else { a.value(i) as f64 });
-                    }
-                }
-                DataType::UInt16 => {
-                    let a = arr.as_primitive::<UInt16Type>();
-                    for i in 0..n {
-                        dst.push(if a.is_null(i) { 0.0 } else { a.value(i) as f64 });
-                    }
-                }
-                DataType::UInt32 => {
-                    let a = arr.as_primitive::<UInt32Type>();
-                    for i in 0..n {
-                        dst.push(if a.is_null(i) { 0.0 } else { a.value(i) as f64 });
-                    }
-                }
-                DataType::UInt64 => {
-                    let a = arr.as_primitive::<UInt64Type>();
-                    for i in 0..n {
-                        dst.push(if a.is_null(i) { 0.0 } else { a.value(i) as f64 });
-                    }
-                }
-                DataType::Float32 => {
-                    let a = arr.as_primitive::<Float32Type>();
-                    for i in 0..n {
-                        let v = if a.is_null(i) { 0.0 } else { a.value(i) as f64 };
-                        dst.push(if v.is_finite() { v } else { 0.0 });
-                    }
-                }
-                DataType::Float64 => {
-                    let a = arr.as_primitive::<Float64Type>();
-                    for i in 0..n {
-                        let v = if a.is_null(i) { 0.0 } else { a.value(i) };
-                        dst.push(if v.is_finite() { v } else { 0.0 });
-                    }
-                }
-                _ => {}
-            }
+            append_parquet_numeric_column(arr.as_ref(), col_name, path, &mut col_values[out_j])?;
         }
     }
 
@@ -4685,13 +4841,280 @@ fn load_numeric_parquet(path: &Path) -> Result<NumericTable, Box<dyn Error>> {
     }
 
     let columns: Vec<String> = numeric_indices.into_iter().map(|(_, name)| name).collect();
-    let mut data = ndarray::Array2::<f64>::zeros((total_rows, columns.len()));
+    let mut data = ndarray::Array2::<Option<f64>>::from_elem((total_rows, columns.len()), None);
     for (j, col) in col_values.iter().enumerate() {
         for (i, &val) in col.iter().enumerate() {
             data[[i, j]] = val;
         }
     }
     Ok(NumericTable { columns, data })
+}
+
+fn load_forensic_csv(
+    path: &Path,
+    cohort_id: &str,
+) -> Result<crate::forensic_workflow::ForensicCohort, Box<dyn Error>> {
+    use crate::forensic_workflow::{ForensicCohort, ForensicRow};
+
+    let mut reader = csv::Reader::from_path(path)?;
+    let headers: Vec<String> = reader
+        .headers()?
+        .iter()
+        .map(|h| h.trim().to_string())
+        .collect();
+    if headers.is_empty() || headers.iter().any(|h| h.is_empty()) {
+        return Err(format!("dataset has missing or empty column headers: {}", path.display()).into());
+    }
+    if headers.iter().collect::<HashSet<_>>().len() != headers.len() {
+        return Err(format!("dataset contains duplicate column headers: {}", path.display()).into());
+    }
+
+    let mut raw_rows: Vec<Vec<String>> = Vec::new();
+    for record in reader.records() {
+        let record = record?;
+        raw_rows.push(record.iter().map(|v| v.to_string()).collect());
+    }
+    if raw_rows.is_empty() {
+        return Err(format!("dataset is empty (0 rows): {}", path.display()).into());
+    }
+
+    let nrows = raw_rows.len();
+    enum ParsedColumn {
+        Numeric(String, Vec<Option<f64>>),
+        Categorical(String, Vec<Option<String>>),
+    }
+
+    let mut parsed_cols = Vec::with_capacity(headers.len());
+    for (col_idx, header) in headers.iter().enumerate() {
+        let mut num_vals = Vec::with_capacity(nrows);
+        let mut all_numeric = true;
+        let mut has_non_missing = false;
+        for row in &raw_rows {
+            let raw = row.get(col_idx).map(String::as_str).unwrap_or("");
+            if is_missing_cell(raw) {
+                num_vals.push(None);
+            } else if let Ok(v) = raw.trim().parse::<f64>() {
+                if v.is_finite() {
+                    has_non_missing = true;
+                    num_vals.push(Some(v));
+                } else {
+                    all_numeric = false;
+                    break;
+                }
+            } else {
+                all_numeric = false;
+                break;
+            }
+        }
+        if all_numeric && has_non_missing {
+            parsed_cols.push(ParsedColumn::Numeric(header.clone(), num_vals));
+        } else {
+            let cat_vals = raw_rows
+                .iter()
+                .map(|row| {
+                    let raw = row.get(col_idx).map(String::as_str).unwrap_or("");
+                    let trimmed = raw.trim();
+                    if crate::candidate::token_is_missing(trimmed) {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                })
+                .collect();
+            parsed_cols.push(ParsedColumn::Categorical(header.clone(), cat_vals));
+        }
+    }
+
+    let mut rows = Vec::with_capacity(nrows);
+    for idx in 0..nrows {
+        let mut numeric_fields = BTreeMap::new();
+        let mut categorical_fields = BTreeMap::new();
+        for col in &parsed_cols {
+            match col {
+                ParsedColumn::Numeric(name, vals) => {
+                    numeric_fields.insert(name.clone(), vals[idx]);
+                }
+                ParsedColumn::Categorical(name, vals) => {
+                    categorical_fields.insert(name.clone(), vals[idx].clone());
+                }
+            }
+        }
+        rows.push(ForensicRow {
+            patient_key: format!("{cohort_id}-row-{idx:06}"),
+            numeric_fields,
+            categorical_fields,
+        });
+    }
+
+    let cohort = ForensicCohort::new(cohort_id, rows);
+    cohort.validate_keys()?;
+    Ok(cohort)
+}
+
+fn load_forensic_parquet(
+    path: &Path,
+    cohort_id: &str,
+) -> Result<crate::forensic_workflow::ForensicCohort, Box<dyn Error>> {
+    use crate::forensic_workflow::{ForensicCohort, ForensicRow};
+    use arrow_array::{Array, BooleanArray, LargeStringArray, StringArray};
+    use arrow_schema::DataType;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    let file = std::fs::File::open(path)?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
+    let schema = builder.schema().clone();
+    let fields = schema.fields();
+    if fields.is_empty() {
+        return Err(format!("dataset has no columns: {}", path.display()).into());
+    }
+    if fields
+        .iter()
+        .map(|f| f.name().as_str())
+        .collect::<HashSet<_>>()
+        .len()
+        != fields.len()
+    {
+        return Err(format!("dataset contains duplicate column names: {}", path.display()).into());
+    }
+
+    enum ColumnStore {
+        Numeric(String, Vec<Option<f64>>),
+        Categorical(String, Vec<Option<String>>),
+    }
+
+    let mut stores: Vec<ColumnStore> = fields
+        .iter()
+        .map(|f| {
+            let name = f.name().clone();
+            if is_numeric_arrow_type(f.data_type()) {
+                Ok(ColumnStore::Numeric(name, Vec::new()))
+            } else if matches!(
+                f.data_type(),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Boolean | DataType::Null
+            ) {
+                Ok(ColumnStore::Categorical(name, Vec::new()))
+            } else {
+                Err(format!(
+                    "unsupported Parquet data type {:?} for column '{}' in {}",
+                    f.data_type(),
+                    name,
+                    path.display()
+                )
+                .into())
+            }
+        })
+        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+
+    let reader = builder.build()?;
+    let mut total_rows = 0usize;
+
+    for batch in reader {
+        let batch = batch?;
+        let n = batch.num_rows();
+        total_rows += n;
+        for (col_idx, store) in stores.iter_mut().enumerate() {
+            let arr = batch.column(col_idx);
+            match store {
+                ColumnStore::Numeric(col_name, dst) => {
+                    append_parquet_numeric_column(arr.as_ref(), col_name, path, dst)?;
+                }
+                ColumnStore::Categorical(col_name, dst) => match arr.data_type() {
+                    DataType::Utf8 => {
+                        let a = arr
+                            .as_any()
+                            .downcast_ref::<StringArray>()
+                            .ok_or_else(|| format!("expected Utf8 array for '{}'", col_name))?;
+                        for i in 0..n {
+                            if a.is_null(i) {
+                                dst.push(None);
+                            } else {
+                                let trimmed = a.value(i).trim();
+                                if crate::candidate::token_is_missing(trimmed) {
+                                    dst.push(None);
+                                } else {
+                                    dst.push(Some(trimmed.to_string()));
+                                }
+                            }
+                        }
+                    }
+                    DataType::LargeUtf8 => {
+                        let a = arr
+                            .as_any()
+                            .downcast_ref::<LargeStringArray>()
+                            .ok_or_else(|| {
+                                format!("expected LargeUtf8 array for '{}'", col_name)
+                            })?;
+                        for i in 0..n {
+                            if a.is_null(i) {
+                                dst.push(None);
+                            } else {
+                                let trimmed = a.value(i).trim();
+                                if crate::candidate::token_is_missing(trimmed) {
+                                    dst.push(None);
+                                } else {
+                                    dst.push(Some(trimmed.to_string()));
+                                }
+                            }
+                        }
+                    }
+                    DataType::Boolean => {
+                        let a = arr
+                            .as_any()
+                            .downcast_ref::<BooleanArray>()
+                            .ok_or_else(|| format!("expected Boolean array for '{}'", col_name))?;
+                        for i in 0..n {
+                            dst.push(if a.is_null(i) {
+                                None
+                            } else {
+                                Some(a.value(i).to_string())
+                            });
+                        }
+                    }
+                    DataType::Null => {
+                        dst.extend(std::iter::repeat_n(None, n));
+                    }
+                    other => {
+                        return Err(format!(
+                            "unsupported categorical Arrow type {:?} for column '{}' in {}",
+                            other,
+                            col_name,
+                            path.display()
+                        )
+                        .into());
+                    }
+                },
+            }
+        }
+    }
+
+    if total_rows == 0 {
+        return Err(format!("dataset is empty (0 rows): {}", path.display()).into());
+    }
+
+    let mut rows = Vec::with_capacity(total_rows);
+    for idx in 0..total_rows {
+        let mut numeric_fields = BTreeMap::new();
+        let mut categorical_fields = BTreeMap::new();
+        for store in &stores {
+            match store {
+                ColumnStore::Numeric(name, vals) => {
+                    numeric_fields.insert(name.clone(), vals[idx]);
+                }
+                ColumnStore::Categorical(name, vals) => {
+                    categorical_fields.insert(name.clone(), vals[idx].clone());
+                }
+            }
+        }
+        rows.push(ForensicRow {
+            patient_key: format!("{cohort_id}-row-{idx:06}"),
+            numeric_fields,
+            categorical_fields,
+        });
+    }
+
+    let cohort = ForensicCohort::new(cohort_id, rows);
+    cohort.validate_keys()?;
+    Ok(cohort)
 }
 
 #[cfg(test)]
@@ -7236,5 +7659,282 @@ mod tests {
         assert_eq!(absent.absent_episodes, 3);
         assert_eq!(absent.missing, 0);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn numeric_table_csv_preserves_missing_as_none_without_zero_imputation() {
+        let path = std::env::temp_dir().join(format!(
+            "janus-numeric-missing-csv-{}.csv",
+            std::process::id()
+        ));
+        let csv_content = "\
+age,score,note,all_na
+20,0.0,alpha,NA
+30,NA,beta,
+40,,gamma,na
+50,NaN,delta,NaN
+60, 2.5 ,epsilon,
+";
+        std::fs::write(&path, csv_content).unwrap();
+
+        let table = load_numeric_table(&path).unwrap();
+        assert_eq!(table.columns, vec!["age", "score"]);
+        assert_eq!(table.nrows(), 5);
+        assert_eq!(table.ncols(), 2);
+
+        // Verify missing values are None (NOT 0.0), while explicit 0.0 is Some(0.0)
+        assert_eq!(table.data[[0, 1]], Some(0.0));
+        assert_eq!(table.data[[1, 1]], None);
+        assert_eq!(table.data[[2, 1]], None);
+        assert_eq!(table.data[[3, 1]], None);
+        assert_eq!(table.data[[4, 1]], Some(2.5));
+
+        assert_eq!(table.observed_column(0), vec![20.0, 30.0, 40.0, 50.0, 60.0]);
+        assert_eq!(table.observed_column(1), vec![0.0, 2.5]);
+        assert_eq!(table.missing_count(0), 0);
+        assert_eq!(table.missing_count(1), 3);
+
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn numeric_table_parquet_preserves_null_and_nan_as_none_and_rejects_inf() {
+        use arrow_array::{ArrayRef, Float64Array, Int32Array, RecordBatch, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+        use parquet::arrow::ArrowWriter;
+        use std::sync::Arc;
+
+        let path = std::env::temp_dir().join(format!(
+            "janus-numeric-missing-parquet-{}.parquet",
+            std::process::id()
+        ));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, true),
+            Field::new("score", DataType::Float64, true),
+            Field::new("label", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![Some(1), None, Some(3)])) as ArrayRef,
+                Arc::new(Float64Array::from(vec![
+                    Some(0.0),
+                    None,
+                    Some(f64::NAN),
+                ])) as ArrayRef,
+                Arc::new(StringArray::from(vec![Some("a"), Some("b"), None])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let mut writer = ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), schema.clone(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let table = load_numeric_table(&path).unwrap();
+        assert_eq!(table.columns, vec!["id", "score"]);
+        assert_eq!(table.data[[0, 0]], Some(1.0));
+        assert_eq!(table.data[[1, 0]], None);
+        assert_eq!(table.data[[2, 0]], Some(3.0));
+        assert_eq!(table.data[[0, 1]], Some(0.0));
+        assert_eq!(table.data[[1, 1]], None);
+        assert_eq!(table.data[[2, 1]], None);
+        assert_eq!(table.observed_column(1), vec![0.0]);
+        assert_eq!(table.missing_count(1), 2);
+        std::fs::remove_file(&path).unwrap();
+
+        // Infinite float in Parquet must return an error
+        let inf_path = std::env::temp_dir().join(format!(
+            "janus-numeric-inf-parquet-{}.parquet",
+            std::process::id()
+        ));
+        let inf_schema = Arc::new(Schema::new(vec![Field::new(
+            "score",
+            DataType::Float64,
+            true,
+        )]));
+        let inf_batch = RecordBatch::try_new(
+            inf_schema.clone(),
+            vec![Arc::new(Float64Array::from(vec![Some(1.0), Some(f64::INFINITY)])) as ArrayRef],
+        )
+        .unwrap();
+        let mut inf_writer =
+            ArrowWriter::try_new(std::fs::File::create(&inf_path).unwrap(), inf_schema, None)
+                .unwrap();
+        inf_writer.write(&inf_batch).unwrap();
+        inf_writer.close().unwrap();
+        assert!(load_numeric_table(&inf_path).is_err());
+        std::fs::remove_file(&inf_path).unwrap();
+    }
+
+    #[test]
+    fn numeric_table_standardized_features_emit_missing_indicators_only_when_missing() {
+        let real_complete = NumericTable {
+            columns: vec!["x".into(), "y".into()],
+            data: ndarray::Array2::from_shape_vec(
+                (2, 2),
+                vec![Some(0.0), Some(10.0), Some(2.0), Some(20.0)],
+            )
+            .unwrap(),
+        };
+        let synth_complete = NumericTable {
+            columns: vec!["x".into(), "y".into()],
+            data: ndarray::Array2::from_shape_vec(
+                (2, 2),
+                vec![Some(1.0), Some(15.0), Some(3.0), Some(25.0)],
+            )
+            .unwrap(),
+        };
+        let (rx_c, sx_c) =
+            NumericTable::build_standardized_features_with_indicators(&real_complete, &synth_complete)
+                .unwrap();
+        assert_eq!(rx_c.ncols(), 2);
+        assert_eq!(sx_c.ncols(), 2);
+
+        // Now synthetic has None in column `x`, while real has Some(0.0) and Some(2.0)
+        let synth_with_na = NumericTable {
+            columns: vec!["x".into(), "y".into()],
+            data: ndarray::Array2::from_shape_vec(
+                (2, 2),
+                vec![None, Some(15.0), Some(0.0), Some(25.0)],
+            )
+            .unwrap(),
+        };
+        let (rx_m, sx_m) =
+            NumericTable::build_standardized_features_with_indicators(&real_complete, &synth_with_na)
+                .unwrap();
+        // Column 0 (x std), Column 1 (y std), Column 2 (x is_missing)
+        assert_eq!(rx_m.ncols(), 3);
+        assert_eq!(sx_m.ncols(), 3);
+        assert_eq!(rx_m[[0, 2]], 0.0);
+        assert_eq!(rx_m[[1, 2]], 0.0);
+        // Synthetic row 0 is None -> standardized residual 0.0 AND indicator 1.0
+        assert_eq!(sx_m[[0, 0]], 0.0);
+        assert_eq!(sx_m[[0, 2]], 1.0);
+        // Synthetic row 1 is Some(0.0) -> standardized (0 - 1)/1 = -1.0 AND indicator 0.0
+        assert!((sx_m[[1, 0]] - (-1.0)).abs() < 1e-12);
+        assert_eq!(sx_m[[1, 2]], 0.0);
+
+        // Zero observed values in `real` uses fallback mean=0.0, std=1.0 and emits indicator
+        let real_all_missing = NumericTable {
+            columns: vec!["x".into()],
+            data: ndarray::Array2::from_shape_vec((2, 1), vec![None, None]).unwrap(),
+        };
+        let synth_some = NumericTable {
+            columns: vec!["x".into()],
+            data: ndarray::Array2::from_shape_vec((2, 1), vec![Some(2.0), None]).unwrap(),
+        };
+        let (rx_z, sx_z) = NumericTable::build_standardized_features_with_indicators(
+            &real_all_missing,
+            &synth_some,
+        )
+        .unwrap();
+        assert_eq!(rx_z.ncols(), 2);
+        assert_eq!(rx_z[[0, 0]], 0.0);
+        assert_eq!(rx_z[[0, 1]], 1.0);
+        assert_eq!(sx_z[[0, 0]], 2.0);
+        assert_eq!(sx_z[[0, 1]], 0.0);
+        assert_eq!(sx_z[[1, 0]], 0.0);
+        assert_eq!(sx_z[[1, 1]], 1.0);
+    }
+
+    #[test]
+    fn load_forensic_cohort_loads_mixed_csv_and_parquet_preserving_missing_values() {
+        use arrow_array::{ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+        use parquet::arrow::ArrowWriter;
+        use std::sync::Arc;
+
+        let csv_path = std::env::temp_dir().join(format!(
+            "janus-forensic-cohort-{}.csv",
+            std::process::id()
+        ));
+        let csv_content = "\
+age,score,grade,flag
+50,0.0,high,true
+,NA,na,false
+60,NaN,,
+";
+        std::fs::write(&csv_path, csv_content).unwrap();
+
+        let cohort = load_forensic_cohort(&csv_path, "csv-study").unwrap();
+        cohort.validate_keys().unwrap();
+        assert_eq!(cohort.rows.len(), 3);
+        assert_eq!(cohort.rows[0].patient_key, "csv-study-row-000000");
+        assert_eq!(cohort.rows[1].patient_key, "csv-study-row-000001");
+        assert_eq!(cohort.rows[2].patient_key, "csv-study-row-000002");
+
+        assert_eq!(cohort.rows[0].numeric_fields.get("age"), Some(&Some(50.0)));
+        assert_eq!(cohort.rows[1].numeric_fields.get("age"), Some(&None));
+        assert_eq!(cohort.rows[0].numeric_fields.get("score"), Some(&Some(0.0)));
+        assert_eq!(cohort.rows[1].numeric_fields.get("score"), Some(&None));
+        assert_eq!(cohort.rows[2].numeric_fields.get("score"), Some(&None));
+        assert_eq!(
+            cohort.rows[0].categorical_fields.get("grade"),
+            Some(&Some("high".to_string()))
+        );
+        assert_eq!(cohort.rows[1].categorical_fields.get("grade"), Some(&None));
+        assert_eq!(cohort.rows[2].categorical_fields.get("grade"), Some(&None));
+        assert_eq!(
+            cohort.rows[0].categorical_fields.get("flag"),
+            Some(&Some("true".to_string()))
+        );
+        assert_eq!(cohort.rows[2].categorical_fields.get("flag"), Some(&None));
+        std::fs::remove_file(&csv_path).unwrap();
+
+        // Mixed Parquet
+        let pq_path = std::env::temp_dir().join(format!(
+            "janus-forensic-cohort-{}.parquet",
+            std::process::id()
+        ));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("age", DataType::Int64, true),
+            Field::new("score", DataType::Float64, true),
+            Field::new("grade", DataType::Utf8, true),
+            Field::new("eligible", DataType::Boolean, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![Some(45), None, Some(70)])) as ArrayRef,
+                Arc::new(Float64Array::from(vec![
+                    Some(0.0),
+                    Some(f64::NAN),
+                    None,
+                ])) as ArrayRef,
+                Arc::new(StringArray::from(vec![Some("low"), Some("NA"), Some("")])) as ArrayRef,
+                Arc::new(BooleanArray::from(vec![Some(true), None, Some(false)])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let mut writer =
+            ArrowWriter::try_new(std::fs::File::create(&pq_path).unwrap(), schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let pq_cohort = load_forensic_cohort(&pq_path, "pq-study").unwrap();
+        pq_cohort.validate_keys().unwrap();
+        assert_eq!(pq_cohort.rows.len(), 3);
+        assert_eq!(pq_cohort.rows[0].patient_key, "pq-study-row-000000");
+        assert_eq!(pq_cohort.rows[0].numeric_fields.get("age"), Some(&Some(45.0)));
+        assert_eq!(pq_cohort.rows[1].numeric_fields.get("age"), Some(&None));
+        assert_eq!(pq_cohort.rows[0].numeric_fields.get("score"), Some(&Some(0.0)));
+        assert_eq!(pq_cohort.rows[1].numeric_fields.get("score"), Some(&None));
+        assert_eq!(pq_cohort.rows[2].numeric_fields.get("score"), Some(&None));
+        assert_eq!(
+            pq_cohort.rows[0].categorical_fields.get("grade"),
+            Some(&Some("low".to_string()))
+        );
+        assert_eq!(pq_cohort.rows[1].categorical_fields.get("grade"), Some(&None));
+        assert_eq!(pq_cohort.rows[2].categorical_fields.get("grade"), Some(&None));
+        assert_eq!(
+            pq_cohort.rows[0].categorical_fields.get("eligible"),
+            Some(&Some("true".to_string()))
+        );
+        assert_eq!(pq_cohort.rows[1].categorical_fields.get("eligible"), Some(&None));
+        assert_eq!(
+            pq_cohort.rows[2].categorical_fields.get("eligible"),
+            Some(&Some("false".to_string()))
+        );
+        std::fs::remove_file(&pq_path).unwrap();
     }
 }

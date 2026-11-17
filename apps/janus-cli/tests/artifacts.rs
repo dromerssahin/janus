@@ -1501,3 +1501,451 @@ fn audit_reproducibility_cli_verifies_lockfile_platform_splits_and_modes() {
 
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn audit_reproducibility_accepts_real_janus_manifests() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = std::env::temp_dir().join(format!(
+        "janus-audit-real-manifests-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let study = root.join("examples/study.yaml");
+    let fixture = root.join("examples/fixture.yaml");
+    let split_cfg = root.join("examples/split-for-fit.yaml");
+    let gen_cfg = root.join("examples/generator.yaml");
+    let eval_cfg = root.join("examples/evaluation.yaml");
+
+    let split_dir = dir.join("split");
+    let run_dir = dir.join("run");
+    let gen_dir = dir.join("generated");
+    let eval_dir = dir.join("eval");
+
+    assert!(cli(&[
+        "split",
+        study.to_str().unwrap(),
+        fixture.to_str().unwrap(),
+        split_cfg.to_str().unwrap(),
+        split_dir.to_str().unwrap(),
+    ]));
+    assert!(cli(&[
+        "run",
+        study.to_str().unwrap(),
+        split_dir.join("development.yaml").to_str().unwrap(),
+        run_dir.to_str().unwrap(),
+    ]));
+    assert!(cli(&[
+        "generate",
+        study.to_str().unwrap(),
+        gen_cfg.to_str().unwrap(),
+        gen_dir.to_str().unwrap(),
+    ]));
+    assert!(cli(&[
+        "evaluate",
+        study.to_str().unwrap(),
+        gen_dir.join("fixture.yaml").to_str().unwrap(),
+        split_dir.join("holdout.yaml").to_str().unwrap(),
+        eval_cfg.to_str().unwrap(),
+        eval_dir.to_str().unwrap(),
+        "--split-manifest",
+        split_dir.join("manifest.yaml").to_str().unwrap(),
+    ]));
+
+    let split_manifest = split_dir.join("manifest.yaml");
+    for (manifest_path, splits_opt, expected_checks) in [
+        (split_manifest.as_path(), None, 3usize),
+        (run_dir.join("manifest.yaml").as_path(), None, 3usize),
+        (gen_dir.join("manifest.yaml").as_path(), None, 3usize),
+        (
+            eval_dir.join("manifest.yaml").as_path(),
+            Some(split_manifest.as_path()),
+            4usize,
+        ),
+    ] {
+        let mut args = vec![
+            "audit-reproducibility",
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--strict",
+        ];
+        if let Some(splits) = splits_opt {
+            args.push("--splits");
+            args.push(splits.to_str().unwrap());
+        }
+        let output = Command::new(env!("CARGO_BIN_EXE_janus-cli"))
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "audit-reproducibility --strict failed for {}:\nstdout: {}\nstderr: {}",
+            manifest_path.display(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let report: janus::ReproducibilityAuditReport =
+            serde_yaml::from_slice(&output.stdout).unwrap();
+        assert!(report.reproducible);
+        assert!(
+            report.warnings.is_empty(),
+            "unexpected warnings for {}: {:?}",
+            manifest_path.display(),
+            report.warnings
+        );
+        assert_eq!(report.checks.len(), expected_checks);
+        assert!(report.checks.iter().all(|c| c.passed));
+        assert!(report.checks[0].actual.starts_with("fnv1a64-yaml:"));
+    }
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn forensic_eval_suite_cli_handles_mixed_cohorts_and_small_cell_suppression() {
+    let dir = std::env::temp_dir().join(format!(
+        "janus-forensic-suite-cli-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let train_csv = dir.join("train.csv");
+    let real_csv = dir.join("real.csv");
+    let synth_csv = dir.join("synth.csv");
+    let suite_out = dir.join("suite_manifest.json");
+    let legacy_out = dir.join("legacy_report.json");
+
+    let mut train_body = String::from("age,biomarker,severity,status\n");
+    let mut real_body = String::from("age,biomarker,severity,status\n");
+    let mut synth_body = String::from("age,biomarker,severity,status\n");
+
+    for i in 0..24 {
+        let age_r = 45 + (i % 10);
+        let bio_r = if i % 6 == 0 {
+            "NA".to_string()
+        } else {
+            format!("{:.2}", 1.2 + (i % 5) as f64 * 0.3)
+        };
+        let sev_r = if i % 4 == 0 { "severe" } else { "mild" };
+        let st_r = if i % 5 == 0 {
+            ""
+        } else if i % 3 == 0 {
+            "dead"
+        } else {
+            "alive"
+        };
+        train_body.push_str(&format!("{age_r},{bio_r},{sev_r},{st_r}\n"));
+        real_body.push_str(&format!("{age_r},{bio_r},{sev_r},{st_r}\n"));
+
+        // Deliberately shifted numeric and categorical distributions in synthetic cohort.
+        let age_s = 72 + (i % 10);
+        let bio_s = if i % 8 == 0 {
+            "0.0".to_string()
+        } else {
+            format!("{:.2}", 4.5 + (i % 5) as f64 * 0.4)
+        };
+        let sev_s = if i % 4 == 0 { "mild" } else { "severe" };
+        let st_s = if i % 2 == 0 { "dead" } else { "alive" };
+        synth_body.push_str(&format!("{age_s},{bio_s},{sev_s},{st_s}\n"));
+    }
+
+    fs::write(&train_csv, train_body).unwrap();
+    fs::write(&real_csv, real_body).unwrap();
+    fs::write(&synth_csv, synth_body).unwrap();
+
+    // 1. Multi-seed forensic suite on >= 10 row mixed numeric + categorical cohorts
+    let suite_cmd = Command::new(env!("CARGO_BIN_EXE_janus-cli"))
+        .args([
+            "forensic-eval",
+            "--real",
+            real_csv.to_str().unwrap(),
+            "--synthetic",
+            synth_csv.to_str().unwrap(),
+            "--training",
+            train_csv.to_str().unwrap(),
+            "--suite",
+            "--seeds",
+            "11,22",
+            "--output",
+            suite_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        suite_cmd.status.success(),
+        "forensic-eval --suite failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&suite_cmd.stdout),
+        String::from_utf8_lossy(&suite_cmd.stderr)
+    );
+
+    let suite_json = fs::read_to_string(&suite_out).unwrap();
+    assert!(!suite_json.contains("reference-row-"));
+    assert!(!suite_json.contains("synthetic-row-"));
+    let manifest: janus::ForensicManifest = serde_json::from_str(&suite_json).unwrap();
+    manifest.validate().unwrap();
+    assert!(!manifest.aggregate_metrics.suppressed);
+    assert_eq!(manifest.seeds, vec![11, 22]);
+    assert_eq!(manifest.aggregate_metrics.training_rows, 24);
+    assert_eq!(manifest.aggregate_metrics.reference_rows, 24);
+    assert_eq!(manifest.aggregate_metrics.generated_rows, 24);
+    assert_eq!(manifest.aggregate_metrics.per_seed_metrics.len(), 2);
+    assert_eq!(manifest.aggregate_metrics.chi_squared_tests.len(), 2);
+    assert_eq!(manifest.aggregate_metrics.ks_tests.len(), 2);
+    assert_eq!(manifest.outcome, janus::ForensicOutcome::Discriminable);
+
+    // 2. Small-cell suppression (< 10 rows) without --training (clones reference as training)
+    let small_real = dir.join("small_real.csv");
+    let small_synth = dir.join("small_synth.csv");
+    let suppressed_out = dir.join("suppressed.json");
+    let mut small_r = String::from("age,severity\n");
+    let mut small_s = String::from("age,severity\n");
+    for i in 0..8 {
+        small_r.push_str(&format!("{},{}\n", 40 + i, if i % 2 == 0 { "mild" } else { "severe" }));
+        small_s.push_str(&format!("{},{}\n", 70 + i, "severe"));
+    }
+    fs::write(&small_real, small_r).unwrap();
+    fs::write(&small_synth, small_s).unwrap();
+
+    let supp_cmd = Command::new(env!("CARGO_BIN_EXE_janus-cli"))
+        .args([
+            "forensic-eval",
+            "--real",
+            small_real.to_str().unwrap(),
+            "--synthetic",
+            small_synth.to_str().unwrap(),
+            "--suite",
+            "--seeds",
+            "11,22",
+            "--output",
+            suppressed_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        supp_cmd.status.success(),
+        "forensic-eval --suite small-cell failed:\nstderr: {}",
+        String::from_utf8_lossy(&supp_cmd.stderr)
+    );
+    let supp_manifest: janus::ForensicManifest =
+        serde_json::from_str(&fs::read_to_string(&suppressed_out).unwrap()).unwrap();
+    supp_manifest.validate().unwrap();
+    assert!(supp_manifest.aggregate_metrics.suppressed);
+    assert_eq!(supp_manifest.outcome, janus::ForensicOutcome::Insufficient);
+    assert!(supp_manifest.aggregate_metrics.chi_squared_tests.is_empty());
+    assert!(supp_manifest.aggregate_metrics.ks_tests.is_empty());
+    assert!(supp_manifest.aggregate_metrics.per_seed_metrics.is_empty());
+
+    // 3. Legacy single-seed mode on mixed cohort includes both KS and chi-squared tests
+    let legacy_cmd = Command::new(env!("CARGO_BIN_EXE_janus-cli"))
+        .args([
+            "forensic-eval",
+            "--real",
+            real_csv.to_str().unwrap(),
+            "--synthetic",
+            synth_csv.to_str().unwrap(),
+            "--seed",
+            "42",
+            "--output",
+            legacy_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        legacy_cmd.status.success(),
+        "legacy forensic-eval on mixed cohort failed:\nstderr: {}",
+        String::from_utf8_lossy(&legacy_cmd.stderr)
+    );
+    let legacy_report: janus::forensic::ForensicReport =
+        serde_json::from_str(&fs::read_to_string(&legacy_out).unwrap()).unwrap();
+    assert_eq!(legacy_report.distributional_tests.len(), 4);
+    assert_eq!(
+        legacy_report
+            .distributional_tests
+            .iter()
+            .filter(|t| t.test_type == "kolmogorov_smirnov")
+            .count(),
+        2
+    );
+    assert_eq!(
+        legacy_report
+            .distributional_tests
+            .iter()
+            .filter(|t| t.test_type == "chi_squared")
+            .count(),
+        2
+    );
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn validate_contract_cli_runs_neurosurgical_validators_and_kaplan_meier() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = std::env::temp_dir().join(format!(
+        "janus-validate-contract-phase3-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let contract = root.join("examples/coherence-contract.yaml");
+    let manifest = root.join("examples/protocol-manifest.yaml");
+    let comparison = root.join("examples/candidate-comparison.yaml");
+
+    // 1. Preserve exact stdout output when no Phase 3 flags are supplied
+    let plain = Command::new(env!("CARGO_BIN_EXE_janus-cli"))
+        .args([
+            "validate-contract",
+            contract.to_str().unwrap(),
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--comparison",
+            comparison.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(plain.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&plain.stdout).trim(),
+        "valid: coherence contract and supplied protocol manifests"
+    );
+
+    // 2. CSV neurosurgical cohort + Kaplan-Meier survival comparison
+    let neuro_csv = dir.join("neuro.csv");
+    fs::write(
+        &neuro_csv,
+        concat!(
+            "record_id,admission_time_hours,surgery_time_hours,discharge_time_hours,followup_90d_time_hours,",
+            "initial_wfns,subsequent_wfns,initial_hunt_hess,subsequent_hunt_hess,documented_acute_intervention,",
+            "discharge_mrs,followup_90d_mrs,documented_recovery_intervention\n",
+            "p1,0,12,120,2160,2,2,2,3,false,2,2,false\n",
+            "p2,0,NA,,2160,,NA,1,1,false,NA,,false\n",
+            "p3,0,80,150,2160,2,2,2,2,false,6,3,false\n",
+        ),
+    )
+    .unwrap();
+
+    let surv_real_csv = dir.join("surv_real.csv");
+    let surv_synth_csv = dir.join("surv_synth.csv");
+    fs::write(
+        &surv_real_csv,
+        concat!(
+            "record_id,time,event_occurred\n",
+            "r1,10,1\n",
+            "r2,20,0\n",
+            "r3,30,1\n",
+            "r4,40,0\n",
+            "r5,NA,1\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &surv_synth_csv,
+        concat!(
+            "record_id,time,event_occurred\n",
+            "s1,5,1\n",
+            "s2,8,1\n",
+            "s3,12,1\n",
+            "s4,15,0\n",
+            "s5,25,\n",
+        ),
+    )
+    .unwrap();
+
+    let report_path = dir.join("contract_report.json");
+    let phase3_out = Command::new(env!("CARGO_BIN_EXE_janus-cli"))
+        .args([
+            "validate-contract",
+            contract.to_str().unwrap(),
+            "--neurosurgical-cohort",
+            neuro_csv.to_str().unwrap(),
+            "--survival-real",
+            surv_real_csv.to_str().unwrap(),
+            "--survival-synthetic",
+            surv_synth_csv.to_str().unwrap(),
+            "--output",
+            report_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        phase3_out.status.success(),
+        "validate-contract Phase 3 failed:\nstderr: {}",
+        String::from_utf8_lossy(&phase3_out.stderr)
+    );
+
+    let report_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+    assert_eq!(report_json["valid"], false);
+    assert_eq!(
+        report_json["contract_id"],
+        "hemoval-development-coherence-v1-draft"
+    );
+
+    let nv: janus::ValidationReport =
+        serde_json::from_value(report_json["neurosurgical_validation"].clone()).unwrap();
+    assert_eq!(nv.total_records, 3);
+    assert_eq!(nv.valid_records, 2);
+    assert_eq!(nv.rejected_records, 1);
+    assert_eq!(nv.missing_timestamp_count, 2);
+    assert_eq!(nv.missing_grade_count, 4);
+    assert_eq!(nv.integrity_failure_count, 1);
+    assert_eq!(nv.plausibility_failure_count, 1);
+
+    let sc: janus::SurvivalCurveComparison =
+        serde_json::from_value(report_json["survival_comparison"].clone()).unwrap();
+    assert_eq!(sc.real_curve.total_records, 5);
+    assert_eq!(sc.real_curve.evaluable_records, 4);
+    assert_eq!(sc.real_curve.missing_records, 1);
+    assert_eq!(sc.synthetic_curve.total_records, 5);
+    assert_eq!(sc.synthetic_curve.evaluable_records, 4);
+    assert_eq!(sc.synthetic_curve.missing_records, 1);
+    assert!(sc.log_rank_statistic.is_finite());
+    assert!((0.0..=1.0).contains(&sc.log_rank_pvalue));
+    assert!(sc.rmst_difference.is_finite());
+
+    // 3. Passing only --survival-real without --survival-synthetic must fail
+    assert!(!cli(&[
+        "validate-contract",
+        contract.to_str().unwrap(),
+        "--survival-real",
+        surv_real_csv.to_str().unwrap(),
+    ]));
+
+    // 4. JSON Vec<NeurosurgicalCoherenceRecord> input works too
+    let neuro_json = dir.join("neuro.json");
+    let valid_records = vec![janus::NeurosurgicalCoherenceRecord {
+        temporal: janus::TemporalTransitionRecord {
+            record_id: "j1".into(),
+            admission_time_hours: Some(0.0),
+            surgery_time_hours: Some(10.0),
+            discharge_time_hours: Some(100.0),
+            followup_90d_time_hours: Some(2160.0),
+        },
+        initial_wfns: Some(2),
+        subsequent_wfns: Some(2),
+        initial_hunt_hess: Some(2),
+        subsequent_hunt_hess: Some(2),
+        documented_acute_intervention: false,
+        discharge_mrs: Some(1),
+        followup_90d_mrs: Some(1),
+        documented_recovery_intervention: false,
+    }];
+    fs::write(&neuro_json, serde_json::to_string(&valid_records).unwrap()).unwrap();
+    let json_cmd = Command::new(env!("CARGO_BIN_EXE_janus-cli"))
+        .args([
+            "validate-contract",
+            contract.to_str().unwrap(),
+            "--neurosurgical-cohort",
+            neuro_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(json_cmd.status.success());
+    let json_out: serde_json::Value = serde_json::from_slice(&json_cmd.stdout).unwrap();
+    assert_eq!(json_out["valid"], true);
+
+    fs::remove_dir_all(dir).unwrap();
+}

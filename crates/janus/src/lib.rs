@@ -14,10 +14,20 @@ pub mod neural;
 pub mod review;
 
 pub use candidate::{
-    compare_candidates, token_is_missing, AggregateComparisonManifest, CandidateAggregateSummary,
-    CandidateComparisonConfig, CandidateMetricsConfig, CandidateSeedMetrics, CohortGenerator,
-    ComparisonDenominators, DagCandidate, FittedModel, ForestCandidate, Row, UtilityBrierConfig,
+    compare_candidates, token_is_missing, AggregateComparisonManifest, BatchSampleResult,
+    CandidateAggregateSummary, CandidateComparisonConfig, CandidateMetricsConfig,
+    CandidateSeedMetrics, CohortGenerator, ComparisonDenominators, DagCandidate, FittedModel,
+    ForestCandidate, InteractionDagCandidate, NeuralCandidate, Row, UtilityBrierConfig,
     UtilityBrierSummary,
+};
+pub use coherence::{
+    audit_reproducibility, cargo_lock_sha256, compare_survival_curves, compute_kaplan_meier,
+    parse_optional_f64, parse_optional_u8, validate_grade_progression, validate_mrs_monotonicity,
+    validate_neurosurgical_cohort, validate_neurosurgical_record, validate_surgical_window_72h,
+    validate_temporal_transitions, KaplanMeierCurve, KaplanMeierPoint, NeuroGradeScale,
+    NeurosurgicalCoherenceRecord, OptionalField, ReproducibilityAuditReport, ReproducibilityCheck,
+    SurvivalCurveComparison, SurvivalObservation, TemporalTransitionRecord, ValidationCategory,
+    ValidationFailure, ValidationReport,
 };
 pub use forensic_workflow::{
     orchestrate_forensic_suite, train_logistic_discriminator, train_random_forest_discriminator,
