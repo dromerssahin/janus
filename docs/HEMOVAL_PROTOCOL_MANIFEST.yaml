@@ -1,0 +1,38 @@
+schema_version: "1"
+protocol_id: hemoval-development-coherence-v1-draft
+status: draft_technical_review_complete
+claim_boundary: bounded_technical_only
+independent_validation_claim: prohibited_without_approved_reserved_reference
+study: HeMoVal
+population: within-cohort development task after the original seed-101 reservation
+patient_unit: record_id with repeat instruments grouped
+variables:
+  - name: ha_wfns
+    role: admission_context
+    allowed_values: [1, 2, 3, 4, 5]
+    missing_is_structural_absence: false
+  - name: fup_mrs
+    role: follow_up_outcome
+    allowed_values: [0, 1, 2, 3, 4, 5, 6]
+    missing_is_structural_absence: false
+reservation:
+  seed: 101
+  apply_before_eligibility: true
+  reserved_reference_status: inspected_and_excluded
+candidate_policy:
+  baselines: [learned_binned_dag, interaction_binned_dag]
+  neural_candidate: exploratory_only
+  selection_frozen: false
+review:
+  protocol: docs/HEMOVAL_BLIND_REVIEW_DRAFT.md
+  fictional_harness: crates/janus/src/review.rs
+  presentation: fictional_fixture_only_until_source_permission_is_verified
+  patient_rows_persisted: false
+  ratings_persisted: aggregate_only
+independent_evaluation:
+  status: unavailable
+  intake: docs/INDEPENDENT_EVALUATION_INTAKE.md
+limitations:
+  - Two variables cannot establish whole-patient realism.
+  - This task uses previously inspected development data.
+  - Technical review does not establish clinical judgment or source permission.
