@@ -4,3 +4,12 @@
 __pycache__/
 *.pyc
 
+
+# Local AI agent instructions and directories
+AGENTS.md
+GEMINI.md
+.geminiignore
+/.agents/
+/.claude/
+/.gemini/
+/.pytest_cache/
