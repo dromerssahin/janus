@@ -1,0 +1,81 @@
+{
+  "@context": [
+    "https://schema.org",
+    "https://doi.org/10.5063/schema/codemeta-2.0"
+  ],
+  "@type": "SoftwareSourceCode",
+  "name": "Janus",
+  "version": "0.2.0",
+  "identifier": "https://doi.org/10.5281/zenodo.24302835",
+  "description": "A contract-driven Rust synthesis and multi-axis forensic auditing engine with an isolated zero-disk Python/PyTorch --stdio IPC bridge supporting strict coherence schema validation, patient-grouped repeated benchmarks with Nadeau-Bengio (2003) resampling-corrected uncertainty, continuous fidelity metrics, multivariable L2 logistic regression utility, tie-aware discriminators calibrated against a real-vs-real null, post-derived full-schema auditing with derivation loss accounting, canonicalized Gower-1971 empirical privacy/MIA evaluation, and complementary small-cell manifest suppression.",
+  "codeRepository": "https://github.com/dromerssahin/janus",
+  "url": "https://github.com/dromerssahin/janus",
+  "isBasedOn": "https://doi.org/10.5281/zenodo.24302836",
+  "license": "https://spdx.org/licenses/Apache-2.0.html",
+  "operatingSystem": [
+    "Linux (x86_64-unknown-linux-gnu verified)"
+  ],
+  "programmingLanguage": [
+    {
+      "@type": "ComputerLanguage",
+      "name": "Rust",
+      "version": "1.99.1 (Edition 2021)"
+    },
+    {
+      "@type": "ComputerLanguage",
+      "name": "Python",
+      "version": "3.13.18 verified (requires-python >=3.11,<3.14)"
+    }
+  ],
+  "runtimePlatform": [
+    "rustc 1.99.1 (x86_64-unknown-linux-gnu)",
+    "Python 3.13.18",
+    "PyTorch 2.15.0+cu132",
+    "ctgan 0.13.0",
+    "scikit-learn 1.9.1",
+    "scipy 1.18.1",
+    "pandas 3.1.1",
+    "numpy 2.5.4"
+  ],
+  "applicationCategory": "Clinical Research Software / Synthetic Tabular Data Auditing",
+  "keywords": [
+    "synthetic clinical cohorts",
+    "intracranial aneurysm",
+    "coherence auditing",
+    "membership inference",
+    "zero-disk IPC",
+    "bounded-claim governance"
+  ],
+  "author": [
+    {
+      "@type": "Person",
+      "givenName": "Omer Selcuk",
+      "familyName": "Sahin",
+      "email": "oselcuks@gmail.com",
+      "@id": "https://orcid.org/0000-0003-2378-9537",
+      "affiliation": {
+        "@type": "Organization",
+        "name": "Department of Neurosurgery, Ankara Etlik City Hospital, Ankara, Türkiye"
+      }
+    },
+    {
+      "@type": "Person",
+      "givenName": "Samet",
+      "familyName": "Dinc",
+      "affiliation": {
+        "@type": "Organization",
+        "name": "Department of Neurosurgery, Ankara Etlik City Hospital, Ankara, Türkiye"
+      }
+    },
+    {
+      "@type": "Person",
+      "givenName": "Engin",
+      "familyName": "Kayikci",
+      "affiliation": {
+        "@type": "Organization",
+        "name": "Department of Neurosurgery, Faculty of Medicine, Muğla Sıtkı Koçman University, Muğla, Türkiye"
+      }
+    }
+  ],
+  "releaseNotes": "v0.2.0 (tag v0.2.0 on branch rev/frontiers-r1-v0.2.0; https://github.com/dromerssahin/janus/releases/tag/v0.2.0; Zenodo concept DOI https://doi.org/10.5281/zenodo.24302835): 197 Rust + 14 Python tests passing, 0 clippy warnings, fresh-clone public build/test/demo verified. Includes strict coherence schema validation (rejects empty rule specs and non-numeric formula targets), explicit unevaluable/suppressed_small_cell outcomes (violation_rate nulled on suppressed entries), complementary derivation-audit suppression (unchanged valid tokens preserved verbatim), numeric token canonicalization, strict Gower (1971) primary + missingness-penalized sensitivity empirical privacy/MIA, balanced 1:1 real-vs-real null, duplicate-grouped stratified tie-aware LR/RF discriminators (with-indicator and no-indicator zero-filled), Nadeau-Bengio (2003) resampled CIs and paired contrasts (incl. vs-null and vs-interaction-dag), multivariable L2 LR utility, clinical variable ordering, observed-only Gaussian copula and indicator-first CART-synthpop, patient-grouped fold-isolated neural inner tuning, interleaved-fit state isolation, 3-rule 14-feature UCI public software demo with clinical column ordering, and controlled n_gen=100 3-repeat scaling benchmark. Public configs and scaling runner live in examples/benchmarks/. Frozen v0.1.0 archived at commit 7015eeb / DOI 10.5281/zenodo.24302836."
+}

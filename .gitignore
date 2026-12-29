@@ -13,3 +13,11 @@ GEMINI.md
 /.claude/
 /.gemini/
 /.pytest_cache/
+
+# Local study outputs, data and submission artifacts
+/data/
+/study_run/
+/submission_package/
+/artifacts/
+/manuscript/
+/revision_r1/

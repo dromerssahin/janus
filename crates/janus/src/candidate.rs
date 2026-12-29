@@ -7,7 +7,7 @@
 
 use crate::{
     coherence::{CandidateComparisonManifest, ProtocolCandidate},
-    neural::{run_neural_bridge_in_memory, NeuralGeneratorConfig, NeuralModelType},
+    neural::{NeuralGeneratorConfig, NeuralModelType},
     software_identity, yaml_fingerprint, Error,
 };
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,7 @@ use std::{
     path::PathBuf,
 };
 
-/// Module result alias using [`crate::Error`].
+/// Module result alias using [`enum@crate::Error`].
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// In-memory patient row mapping variable names to string tokens.
@@ -70,6 +70,15 @@ fn canonical_state(raw: &str) -> String {
     }
 }
 
+/// Treatment-stratified empirical missingness masks attached directly to a [`FittedModel`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaskStrata {
+    pub missing_cols: Vec<String>,
+    pub stratum_col: Option<String>,
+    pub by_stratum: BTreeMap<String, Vec<Vec<bool>>>,
+    pub all_masks: Vec<Vec<bool>>,
+}
+
 /// In-memory fitted model representation produced by [`CohortGenerator::fit`].
 ///
 /// Deliberately omits `Serialize` and `Deserialize` so fitted model state and training rows
@@ -80,6 +89,8 @@ pub struct FittedModel {
     pub variable_order: Vec<String>,
     pub parent_indices: Vec<Vec<usize>>,
     pub training_rows: Vec<Row>,
+    pub row_groups: Option<Vec<String>>,
+    pub mask_strata: Option<MaskStrata>,
 }
 
 /// Per-seed sampled rows and per-variable sparse parent backoff counts.
@@ -120,6 +131,23 @@ pub trait CohortGenerator {
             sparse_backoff_counts: BTreeMap::new(),
         })
     }
+
+    /// Optional aggregate/runtime metadata from the most recent generation batch (e.g., neural
+    /// library versions and dev-only selected hyperparameters). Must never contain patient rows.
+    fn last_run_metadata(&self) -> Option<serde_json::Value> {
+        None
+    }
+
+    /// Fit with optional opaque patient-group IDs (`row_groups`, aligned 1-to-1 with
+    /// `training_rows`) and explicit clinical/temporal `variable_order`.
+    fn fit_with_context(
+        &self,
+        training_rows: &[Row],
+        _row_groups: Option<&[String]>,
+        _variable_order: Option<&[String]>,
+    ) -> Result<FittedModel> {
+        self.fit(training_rows)
+    }
 }
 
 fn default_schema_version() -> String {
@@ -158,7 +186,12 @@ fn default_true() -> bool {
     true
 }
 
-/// Binary predictive utility task configuration evaluated via Brier score on reference rows.
+fn default_l2_lambda() -> f64 {
+    1.0
+}
+
+/// Binary predictive utility task configuration evaluated via multivariable L2 LR and optional
+/// legacy discrete lookup baseline on reference rows.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct UtilityBrierConfig {
@@ -166,6 +199,12 @@ pub struct UtilityBrierConfig {
     pub predictor: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub additional_predictors: Vec<String>,
+    /// Optional explicit predictor list for multivariable L2-regularized logistic regression.
+    /// Defaults to `[predictor] + additional_predictors` when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lr_predictors: Vec<String>,
+    #[serde(default = "default_l2_lambda")]
+    pub l2_lambda: f64,
     pub target: String,
     pub positive_values: Vec<String>,
     pub negative_values: Vec<String>,
@@ -197,6 +236,18 @@ impl UtilityBrierConfig {
                         .into(),
                 ));
             }
+        }
+        let mut lr_seen = HashSet::new();
+        for pred in &self.lr_predictors {
+            if pred.trim().is_empty() || pred == &self.target || !lr_seen.insert(pred) {
+                return Err(Error::Input(
+                    "utility lr_predictors must be non-empty, unique, and distinct from target"
+                        .into(),
+                ));
+            }
+        }
+        if !self.l2_lambda.is_finite() || self.l2_lambda <= 0.0 {
+            return Err(Error::Input("utility l2_lambda must be finite and > 0".into()));
         }
         let mut labels = HashSet::new();
         for label in self
@@ -279,6 +330,7 @@ pub struct CandidateComparisonConfig {
     pub candidate_names: Vec<String>,
     pub split_fingerprint: String,
     pub sample_count_per_seed: usize,
+    #[serde(alias = "sample_seeds")]
     pub seeds: Vec<u64>,
     pub metrics: CandidateMetricsConfig,
 }
@@ -419,6 +471,14 @@ pub struct CandidateAggregateSummary {
     pub per_seed: Vec<CandidateSeedMetrics>,
 }
 
+fn default_operating_system() -> String {
+    std::env::consts::OS.into()
+}
+
+fn default_architecture() -> String {
+    std::env::consts::ARCH.into()
+}
+
 /// Aggregate comparison manifest extending [`CandidateComparisonManifest`].
 ///
 /// Contains only aggregate metrics, shared denominators, fingerprints, software identity,
@@ -435,6 +495,10 @@ pub struct AggregateComparisonManifest {
     pub candidate_summaries: Vec<CandidateAggregateSummary>,
     pub software_version: String,
     pub dependency_lock_fingerprint: String,
+    #[serde(default = "default_operating_system")]
+    pub operating_system: String,
+    #[serde(default = "default_architecture")]
+    pub architecture: String,
     pub limitations: Vec<String>,
 }
 
@@ -865,6 +929,8 @@ pub fn compare_candidates(
         candidate_summaries,
         software_version: sw.package_version,
         dependency_lock_fingerprint: sw.dependency_lock_fingerprint,
+        operating_system: sw.operating_system,
+        architecture: sw.architecture,
         limitations: vec![
             "Aggregate in-memory technical candidate comparison only; statistical similarity or predictive utility does not establish clinical plausibility, causal validity, privacy safety, or external transportability.".into(),
             "All candidates are evaluated under identical splits, seeds, and reference denominators; seed variation does not constitute a formal confidence interval or establish a general winner.".into(),
@@ -902,7 +968,12 @@ enum BinnedLearningMode {
     InteractionDag,
 }
 
-fn build_binned_states(rows: &[Row], variables: &[String]) -> Vec<Vec<String>> {
+fn build_binned_states_with_bins(
+    rows: &[Row],
+    variables: &[String],
+    quantile_bins: usize,
+) -> Vec<Vec<String>> {
+    let n_bins = quantile_bins.max(2);
     if rows.is_empty() || variables.is_empty() {
         return Vec::new();
     }
@@ -928,8 +999,8 @@ fn build_binned_states(rows: &[Row], variables: &[String]) -> Vec<Vec<String>> {
         let is_numeric = has_non_missing && all_non_missing_numeric;
         let cuts: Vec<f64> = if is_numeric {
             numeric_values.sort_by(f64::total_cmp);
-            (1..4)
-                .map(|j| numeric_values[(numeric_values.len() - 1) * j / 4])
+            (1..n_bins)
+                .map(|j| numeric_values[(numeric_values.len() - 1) * j / n_bins])
                 .collect()
         } else {
             Vec::new()
@@ -947,6 +1018,221 @@ fn build_binned_states(rows: &[Row], variables: &[String]) -> Vec<Vec<String>> {
         }
     }
     states
+}
+
+fn build_binned_states(rows: &[Row], variables: &[String]) -> Vec<Vec<String>> {
+    build_binned_states_with_bins(rows, variables, 4)
+}
+
+/// Public graphical dependence mode for [`ConfigurableGraphicalCandidate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphicalMode {
+    Forest,
+    Dag,
+    InteractionDag,
+}
+
+impl GraphicalMode {
+    fn to_internal(self) -> BinnedLearningMode {
+        match self {
+            GraphicalMode::Forest => BinnedLearningMode::Forest,
+            GraphicalMode::Dag => BinnedLearningMode::GreedyDag,
+            GraphicalMode::InteractionDag => BinnedLearningMode::InteractionDag,
+        }
+    }
+}
+
+/// Naive mean/mode imputation applied solely inside training rows for ablation experiments.
+fn impute_missing_naive(rows: &[Row], variables: &[String]) -> Vec<Row> {
+    let mut fill_values: BTreeMap<String, String> = BTreeMap::new();
+    for col in variables {
+        let mut num_vals = Vec::new();
+        let mut all_num = true;
+        let mut mode_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for row in rows {
+            let raw = row.get(col).unwrap_or("").trim();
+            if token_is_missing(raw) {
+                continue;
+            }
+            *mode_counts.entry(raw.to_string()).or_default() += 1;
+            if all_num {
+                match raw.parse::<f64>() {
+                    Ok(v) if v.is_finite() => num_vals.push(v),
+                    _ => all_num = false,
+                }
+            }
+        }
+        let fill = if all_num && !num_vals.is_empty() {
+            let mean = num_vals.iter().sum::<f64>() / num_vals.len() as f64;
+            format!("{mean:.6}")
+        } else {
+            mode_counts
+                .into_iter()
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+                .map(|(k, _)| k)
+                .unwrap_or_else(|| "NA".into())
+        };
+        fill_values.insert(col.clone(), fill);
+    }
+    rows.iter()
+        .map(|row| {
+            let mut fields = row.fields.clone();
+            for col in variables {
+                let raw = fields.get(col).map(String::as_str).unwrap_or("");
+                if token_is_missing(raw) {
+                    fields.insert(col.clone(), fill_values[col].clone());
+                }
+            }
+            Row { fields }
+        })
+        .collect()
+}
+
+/// Missingness-handling mode for [`ConfigurableGraphicalCandidate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingnessMode {
+    /// Keep `"NA"` as a first-class discrete state during structure learning and sampling.
+    NativeExplicitNa,
+    /// Naive mean/mode imputation inside training rows (deliberately strips missing tokens).
+    NaiveImpute,
+    /// Fit on naive-imputed training rows, then overlay a learned conditional missingness mask
+    /// so missingness-indicator absence cannot trivially separate synthetic vs reference rows.
+    ImputeThenReapplyMask,
+}
+
+/// Public group-level overlap audit recorded for each outer split without exposing patient IDs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SplitGroupAudit {
+    pub outer_split_seed: u64,
+    pub total_unique_patients: usize,
+    pub train_unique_patients: usize,
+    pub ref_unique_patients: usize,
+    pub overlapping_patients: usize,
+    pub train_rows: usize,
+    pub ref_rows: usize,
+}
+
+/// Deterministic in-memory cohort split (optionally grouped by `patient_id_col`, which is dropped
+/// from emitted feature rows so identifiers never enter synthetic generators).
+pub fn in_memory_split_rows(
+    rows: &[Row],
+    train_prop: f64,
+    seed: u64,
+    patient_id_col: Option<&str>,
+) -> Result<(Vec<Row>, Vec<Row>)> {
+    let (train, reference, _, _) =
+        in_memory_split_rows_with_groups(rows, train_prop, seed, patient_id_col)?;
+    Ok((train, reference))
+}
+
+type SplitWithGroups = (Vec<Row>, Vec<Row>, Option<Vec<String>>, SplitGroupAudit);
+
+/// Deterministic in-memory split also emitting opaque `"G<idx>"` group labels aligned 1-to-1
+/// with `train` (for patient-grouped inner tuning) and a zero-PII [`SplitGroupAudit`].
+pub fn in_memory_split_rows_with_groups(
+    rows: &[Row],
+    train_prop: f64,
+    seed: u64,
+    patient_id_col: Option<&str>,
+) -> Result<SplitWithGroups> {
+    if rows.len() < 2 {
+        return Err(Error::Input("in_memory_split_rows requires at least 2 rows".into()));
+    }
+    if !(0.05..=0.95).contains(&train_prop) {
+        return Err(Error::Input("train_prop must be between 0.05 and 0.95".into()));
+    }
+    let strip_id = |row: &Row| -> Row {
+        match patient_id_col {
+            Some(pid) => {
+                let mut fields = row.fields.clone();
+                fields.remove(pid);
+                Row { fields }
+            }
+            None => row.clone(),
+        }
+    };
+
+    let mut state = seed.wrapping_add(0x9e3779b97f4a7c15);
+    if let Some(pid_col) = patient_id_col {
+        let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (idx, row) in rows.iter().enumerate() {
+            let key = row.get(pid_col).unwrap_or("").trim();
+            if token_is_missing(key) {
+                return Err(Error::Input(format!(
+                    "patient_id_col '{pid_col}' contains missing value at row {idx}"
+                )));
+            }
+            groups.entry(key.to_string()).or_default().push(idx);
+        }
+        let mut keys: Vec<String> = groups.keys().cloned().collect();
+        let total_unique = keys.len();
+        if total_unique < 2 {
+            return Err(Error::Input("patient-grouped split requires >= 2 unique patients".into()));
+        }
+        for i in (1..keys.len()).rev() {
+            let j = sample_bounded_index(&mut state, i + 1);
+            keys.swap(i, j);
+        }
+        let n_train_g = ((keys.len() as f64 * train_prop).round() as usize)
+            .clamp(1, keys.len() - 1);
+        let train_keys: HashSet<&str> = keys[..n_train_g].iter().map(String::as_str).collect();
+        let mut opaque_map: BTreeMap<&str, String> = BTreeMap::new();
+        for (gi, key) in keys[..n_train_g].iter().enumerate() {
+            opaque_map.insert(key.as_str(), format!("G{gi}"));
+        }
+        let mut train = Vec::new();
+        let mut train_groups = Vec::new();
+        let mut reference = Vec::new();
+        for (k, idxs) in &groups {
+            if train_keys.contains(k.as_str()) {
+                let g_lbl = opaque_map[k.as_str()].clone();
+                for &idx in idxs {
+                    train.push(strip_id(&rows[idx]));
+                    train_groups.push(g_lbl.clone());
+                }
+            } else {
+                for &idx in idxs {
+                    reference.push(strip_id(&rows[idx]));
+                }
+            }
+        }
+        let ref_keys: HashSet<&str> = keys[n_train_g..].iter().map(String::as_str).collect();
+        let overlapping_patients = train_keys.intersection(&ref_keys).count();
+        if overlapping_patients != 0 {
+            return Err(Error::Input(
+                "patient-grouped split produced non-zero train/reference overlap".into(),
+            ));
+        }
+        let audit = SplitGroupAudit {
+            outer_split_seed: seed,
+            total_unique_patients: total_unique,
+            train_unique_patients: n_train_g,
+            ref_unique_patients: total_unique - n_train_g,
+            overlapping_patients,
+            train_rows: train.len(),
+            ref_rows: reference.len(),
+        };
+        return Ok((train, reference, Some(train_groups), audit));
+    }
+
+    let mut indices: Vec<usize> = (0..rows.len()).collect();
+    for i in (1..indices.len()).rev() {
+        let j = sample_bounded_index(&mut state, i + 1);
+        indices.swap(i, j);
+    }
+    let n_train = ((rows.len() as f64 * train_prop).round() as usize).clamp(1, rows.len() - 1);
+    let train: Vec<Row> = indices[..n_train].iter().map(|&i| strip_id(&rows[i])).collect();
+    let reference: Vec<Row> = indices[n_train..].iter().map(|&i| strip_id(&rows[i])).collect();
+    let audit = SplitGroupAudit {
+        outer_split_seed: seed,
+        total_unique_patients: rows.len(),
+        train_unique_patients: train.len(),
+        ref_unique_patients: reference.len(),
+        overlapping_patients: 0,
+        train_rows: train.len(),
+        ref_rows: reference.len(),
+    };
+    Ok((train, reference, None, audit))
 }
 
 fn find_second_parent<'s>(
@@ -1033,12 +1319,13 @@ fn find_joint_parent_pair<'s>(
     best.map(|(a, b, _)| (a, b))
 }
 
-fn fit_binned_structure(
+fn fit_binned_structure_with_bins(
     training_rows: &[Row],
     variables: &[String],
     mode: BinnedLearningMode,
+    quantile_bins: usize,
 ) -> Vec<Vec<usize>> {
-    let states = build_binned_states(training_rows, variables);
+    let states = build_binned_states_with_bins(training_rows, variables, quantile_bins);
     let mut parents = vec![Vec::new(); variables.len()];
     if states.is_empty() {
         return parents;
@@ -1102,6 +1389,24 @@ fn fit_binned_structure(
     parents
 }
 
+fn resolve_variable_order(training_rows: &[Row], requested: Option<&[String]>) -> Result<Vec<String>> {
+    let ascii_vars = validate_cohort_rows(training_rows, "training")?;
+    let Some(req) = requested else {
+        return Ok(ascii_vars);
+    };
+    if req.is_empty() {
+        return Ok(ascii_vars);
+    }
+    let expected: HashSet<&str> = ascii_vars.iter().map(String::as_str).collect();
+    let got: HashSet<&str> = req.iter().map(String::as_str).collect();
+    if req.len() != ascii_vars.len() || got != expected {
+        return Err(Error::Input(
+            "requested variable_order must be an exact permutation of the training schema".into(),
+        ));
+    }
+    Ok(req.to_vec())
+}
+
 fn validate_fitted_for_sampling(fitted: &FittedModel, count: usize) -> Result<()> {
     if fitted.training_rows.is_empty() || fitted.variable_order.is_empty() {
         return Err(Error::Input(
@@ -1114,7 +1419,9 @@ fn validate_fitted_for_sampling(fitted: &FittedModel, count: usize) -> Result<()
         ));
     }
     let train_vars = validate_cohort_rows(&fitted.training_rows, "training")?;
-    if train_vars != fitted.variable_order {
+    let tv_set: HashSet<&str> = train_vars.iter().map(String::as_str).collect();
+    let vo_set: HashSet<&str> = fitted.variable_order.iter().map(String::as_str).collect();
+    if fitted.variable_order.len() != train_vars.len() || vo_set != tv_set {
         return Err(Error::Input(
             "fitted model variable_order does not match training_rows schema".into(),
         ));
@@ -1220,19 +1527,268 @@ fn sample_from_fitted_with_backoffs(
     Ok((rows, backoffs))
 }
 
-fn fit_binned_candidate(
+fn fit_binned_candidate_with_order(
     training_rows: &[Row],
     candidate_name: &str,
     mode: BinnedLearningMode,
+    requested_order: Option<&[String]>,
 ) -> Result<FittedModel> {
-    let variable_order = validate_cohort_rows(training_rows, "training")?;
-    let parent_indices = fit_binned_structure(training_rows, &variable_order, mode);
+    let variable_order = resolve_variable_order(training_rows, requested_order)?;
+    let parent_indices = fit_binned_structure_with_bins(training_rows, &variable_order, mode, 4);
     Ok(FittedModel {
         candidate_name: candidate_name.into(),
         variable_order,
         parent_indices,
         training_rows: training_rows.to_vec(),
+        row_groups: None,
+        mask_strata: None,
     })
+}
+
+fn fit_binned_candidate(
+    training_rows: &[Row],
+    candidate_name: &str,
+    mode: BinnedLearningMode,
+) -> Result<FittedModel> {
+    fit_binned_candidate_with_order(training_rows, candidate_name, mode, None)
+}
+
+/// Independent column-wise empirical baseline generator preserving observed `"NA"` rates.
+#[derive(Debug, Clone, Default)]
+pub struct MarginalCandidate;
+
+impl CohortGenerator for MarginalCandidate {
+    fn fit(&self, training_rows: &[Row]) -> Result<FittedModel> {
+        let variable_order = validate_cohort_rows(training_rows, "training")?;
+        Ok(FittedModel {
+            candidate_name: "marginal".into(),
+            parent_indices: vec![Vec::new(); variable_order.len()],
+            variable_order,
+            training_rows: training_rows.to_vec(),
+            row_groups: None,
+            mask_strata: None,
+        })
+    }
+
+    fn sample(&self, fitted: &FittedModel, count: usize, seed: u64) -> Result<Vec<Row>> {
+        validate_fitted_for_sampling(fitted, count)?;
+        let mut state = seed ^ 0xa5a5_5a5a_f0f0_0f0f;
+        let n_train = fitted.training_rows.len();
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let mut fields = BTreeMap::new();
+            for var_name in &fitted.variable_order {
+                let idx = sample_bounded_index(&mut state, n_train);
+                let val = fitted.training_rows[idx]
+                    .get(var_name)
+                    .unwrap_or("NA")
+                    .to_string();
+                fields.insert(var_name.clone(), val);
+            }
+            out.push(Row { fields });
+        }
+        Ok(out)
+    }
+}
+
+/// Exact row-wise bootstrap baseline (fidelity ceiling and worst-case privacy floor).
+#[derive(Debug, Clone, Default)]
+pub struct RowBootstrapCandidate;
+
+impl CohortGenerator for RowBootstrapCandidate {
+    fn fit(&self, training_rows: &[Row]) -> Result<FittedModel> {
+        let variable_order = validate_cohort_rows(training_rows, "training")?;
+        Ok(FittedModel {
+            candidate_name: "row-bootstrap".into(),
+            parent_indices: vec![Vec::new(); variable_order.len()],
+            variable_order,
+            training_rows: training_rows.to_vec(),
+            row_groups: None,
+            mask_strata: None,
+        })
+    }
+
+    fn sample(&self, fitted: &FittedModel, count: usize, seed: u64) -> Result<Vec<Row>> {
+        validate_fitted_for_sampling(fitted, count)?;
+        let mut state = seed ^ 0x517c_c1b7_2722_0a95;
+        let n_train = fitted.training_rows.len();
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let idx = sample_bounded_index(&mut state, n_train);
+            out.push(fitted.training_rows[idx].clone());
+        }
+        Ok(out)
+    }
+}
+
+/// Build empirical missingness masks stratified by `treatment_group` (when present) so
+/// re-applied masks preserve treatment-to-missingness structural compatibility.
+fn build_stratified_missingness_masks(
+    training_rows: &[Row],
+    variable_order: &[String],
+) -> Option<MaskStrata> {
+    let missing_cols: Vec<String> = variable_order
+        .iter()
+        .filter(|col| {
+            training_rows
+                .iter()
+                .any(|r| token_is_missing(r.get(col).unwrap_or("")))
+        })
+        .cloned()
+        .collect();
+    if missing_cols.is_empty() {
+        return None;
+    }
+    let stratum_col = ["treatment_group", "tumor_tier"]
+        .into_iter()
+        .find(|c| variable_order.iter().any(|v| v == c))
+        .map(str::to_string);
+    let mut by_stratum: BTreeMap<String, Vec<Vec<bool>>> = BTreeMap::new();
+    let mut all_masks: Vec<Vec<bool>> = Vec::with_capacity(training_rows.len());
+    for row in training_rows {
+        let mask: Vec<bool> = missing_cols
+            .iter()
+            .map(|c| token_is_missing(row.get(c).unwrap_or("")))
+            .collect();
+        if let Some(ref sc) = stratum_col {
+            let key = row.get(sc).unwrap_or("NA").trim().to_string();
+            by_stratum.entry(key).or_default().push(mask.clone());
+        }
+        all_masks.push(mask);
+    }
+    Some(MaskStrata {
+        missing_cols,
+        stratum_col,
+        by_stratum,
+        all_masks,
+    })
+}
+
+/// Configurable binned graphical generator supporting quantile-bin, ordering, naive-imputation,
+/// and treatment-stratified mask-reapplied imputation ablations.
+#[derive(Debug, Clone)]
+pub struct ConfigurableGraphicalCandidate {
+    pub candidate_name: String,
+    pub mode: GraphicalMode,
+    pub quantile_bins: usize,
+    pub missingness_mode: MissingnessMode,
+    pub force_ascii_order: bool,
+}
+
+impl ConfigurableGraphicalCandidate {
+    pub fn new(
+        candidate_name: impl Into<String>,
+        mode: GraphicalMode,
+        quantile_bins: usize,
+        missingness_mode: MissingnessMode,
+        force_ascii_order: bool,
+    ) -> Self {
+        Self {
+            candidate_name: candidate_name.into(),
+            mode,
+            quantile_bins: quantile_bins.max(2),
+            missingness_mode,
+            force_ascii_order,
+        }
+    }
+}
+
+impl CohortGenerator for ConfigurableGraphicalCandidate {
+    fn fit(&self, training_rows: &[Row]) -> Result<FittedModel> {
+        self.fit_with_context(training_rows, None, None)
+    }
+
+    fn fit_with_context(
+        &self,
+        training_rows: &[Row],
+        row_groups: Option<&[String]>,
+        requested_order: Option<&[String]>,
+    ) -> Result<FittedModel> {
+        let effective_order = if self.force_ascii_order {
+            validate_cohort_rows(training_rows, "training")?
+        } else {
+            resolve_variable_order(training_rows, requested_order)?
+        };
+        let prepared = match self.missingness_mode {
+            MissingnessMode::NativeExplicitNa => training_rows.to_vec(),
+            MissingnessMode::NaiveImpute | MissingnessMode::ImputeThenReapplyMask => {
+                impute_missing_naive(training_rows, &effective_order)
+            }
+        };
+        let mask_strata = if self.missingness_mode == MissingnessMode::ImputeThenReapplyMask {
+            build_stratified_missingness_masks(training_rows, &effective_order)
+        } else {
+            None
+        };
+        let parent_indices = fit_binned_structure_with_bins(
+            &prepared,
+            &effective_order,
+            self.mode.to_internal(),
+            self.quantile_bins,
+        );
+        Ok(FittedModel {
+            candidate_name: self.candidate_name.clone(),
+            variable_order: effective_order,
+            parent_indices,
+            training_rows: prepared,
+            row_groups: row_groups.map(|g| g.to_vec()),
+            mask_strata,
+        })
+    }
+
+    fn sample(&self, fitted: &FittedModel, count: usize, seed: u64) -> Result<Vec<Row>> {
+        self.sample_batch_with_backoffs(fitted, count, &[seed])
+            .map(|mut res| res.draws.remove(&seed).unwrap_or_default())
+    }
+
+    fn sample_batch_with_backoffs(
+        &self,
+        fitted: &FittedModel,
+        count: usize,
+        seeds: &[u64],
+    ) -> Result<BatchSampleResult> {
+        validate_fitted_for_sampling(fitted, count)?;
+        let states = build_binned_states_with_bins(
+            &fitted.training_rows,
+            &fitted.variable_order,
+            self.quantile_bins,
+        );
+        let mut draws = BTreeMap::new();
+        let mut sparse_backoff_counts = BTreeMap::new();
+        for &seed in seeds {
+            let (mut rows, backoffs) = sample_for_seed_with_states(fitted, &states, count, seed);
+            if let Some(ref strata) = fitted.mask_strata {
+                let mut mask_state = seed ^ 0x4d41_534b_5f52_4541_u64;
+                for row in &mut rows {
+                    let pool = strata
+                        .stratum_col
+                        .as_deref()
+                        .and_then(|sc| row.get(sc))
+                        .map(|s| s.trim())
+                        .and_then(|k| strata.by_stratum.get(k))
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or(&strata.all_masks);
+                    if !pool.is_empty() {
+                        let pick = sample_bounded_index(&mut mask_state, pool.len());
+                        let mask = &pool[pick];
+                        for (col, &is_na) in strata.missing_cols.iter().zip(mask.iter()) {
+                            if is_na {
+                                row.fields.insert(col.clone(), "NA".to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            draws.insert(seed, rows);
+            if !backoffs.is_empty() {
+                sparse_backoff_counts.insert(seed, backoffs);
+            }
+        }
+        Ok(BatchSampleResult {
+            draws,
+            sparse_backoff_counts,
+        })
+    }
 }
 
 /// Single-parent ordered mutual-information binned forest baseline generator.
@@ -1242,6 +1798,20 @@ pub struct ForestCandidate;
 impl CohortGenerator for ForestCandidate {
     fn fit(&self, training_rows: &[Row]) -> Result<FittedModel> {
         fit_binned_candidate(training_rows, "forest", BinnedLearningMode::Forest)
+    }
+
+    fn fit_with_context(
+        &self,
+        training_rows: &[Row],
+        _row_groups: Option<&[String]>,
+        variable_order: Option<&[String]>,
+    ) -> Result<FittedModel> {
+        fit_binned_candidate_with_order(
+            training_rows,
+            "forest",
+            BinnedLearningMode::Forest,
+            variable_order,
+        )
     }
 
     fn sample(&self, fitted: &FittedModel, count: usize, seed: u64) -> Result<Vec<Row>> {
@@ -1275,6 +1845,20 @@ pub struct DagCandidate;
 impl CohortGenerator for DagCandidate {
     fn fit(&self, training_rows: &[Row]) -> Result<FittedModel> {
         fit_binned_candidate(training_rows, "dag", BinnedLearningMode::GreedyDag)
+    }
+
+    fn fit_with_context(
+        &self,
+        training_rows: &[Row],
+        _row_groups: Option<&[String]>,
+        variable_order: Option<&[String]>,
+    ) -> Result<FittedModel> {
+        fit_binned_candidate_with_order(
+            training_rows,
+            "dag",
+            BinnedLearningMode::GreedyDag,
+            variable_order,
+        )
     }
 
     fn sample(&self, fitted: &FittedModel, count: usize, seed: u64) -> Result<Vec<Row>> {
@@ -1314,6 +1898,20 @@ impl CohortGenerator for InteractionDagCandidate {
         )
     }
 
+    fn fit_with_context(
+        &self,
+        training_rows: &[Row],
+        _row_groups: Option<&[String]>,
+        variable_order: Option<&[String]>,
+    ) -> Result<FittedModel> {
+        fit_binned_candidate_with_order(
+            training_rows,
+            "interaction_dag",
+            BinnedLearningMode::InteractionDag,
+            variable_order,
+        )
+    }
+
     fn sample(&self, fitted: &FittedModel, count: usize, seed: u64) -> Result<Vec<Row>> {
         sample_from_fitted_with_backoffs(fitted, count, seed).map(|(rows, _)| rows)
     }
@@ -1343,11 +1941,21 @@ impl CohortGenerator for InteractionDagCandidate {
 pub struct NeuralCandidate {
     pub config: NeuralGeneratorConfig,
     pub bridge_script: Option<PathBuf>,
+    pub last_manifest: std::sync::Arc<std::sync::Mutex<Option<serde_json::Value>>>,
 }
 
 impl CohortGenerator for NeuralCandidate {
     fn fit(&self, training_rows: &[Row]) -> Result<FittedModel> {
-        let variable_order = validate_cohort_rows(training_rows, "training")?;
+        self.fit_with_context(training_rows, None, None)
+    }
+
+    fn fit_with_context(
+        &self,
+        training_rows: &[Row],
+        row_groups: Option<&[String]>,
+        requested_order: Option<&[String]>,
+    ) -> Result<FittedModel> {
+        let variable_order = resolve_variable_order(training_rows, requested_order)?;
         self.config.validate()?;
         if let Some(discrete) = &self.config.discrete_columns {
             for col in discrete {
@@ -1361,13 +1969,19 @@ impl CohortGenerator for NeuralCandidate {
         let candidate_name = match self.config.model_type {
             NeuralModelType::Ctgan => "neural-ctgan",
             NeuralModelType::Tvae => "neural-tvae",
+            NeuralModelType::CtganTuned => "neural-ctgan-tuned",
+            NeuralModelType::TvaeTuned => "neural-tvae-tuned",
+            NeuralModelType::GaussianCopula => "gaussian-copula",
+            NeuralModelType::CartSynthpop => "cart-synthpop",
         }
-        .into();
+        .to_string();
         Ok(FittedModel {
             candidate_name,
             parent_indices: vec![Vec::new(); variable_order.len()],
             variable_order,
             training_rows: training_rows.to_vec(),
+            row_groups: row_groups.map(|g| g.to_vec()),
+            mask_strata: None,
         })
     }
 
@@ -1400,7 +2014,9 @@ impl CohortGenerator for NeuralCandidate {
             return Err(Error::Input("sample seeds must not be empty".into()));
         }
         let train_vars = validate_cohort_rows(&fitted.training_rows, "training")?;
-        if train_vars != fitted.variable_order {
+        let tv_set: HashSet<&str> = train_vars.iter().map(String::as_str).collect();
+        let vo_set: HashSet<&str> = fitted.variable_order.iter().map(String::as_str).collect();
+        if fitted.variable_order.len() != train_vars.len() || vo_set != tv_set {
             return Err(Error::Input(
                 "fitted model variable_order does not match training_rows schema".into(),
             ));
@@ -1412,13 +2028,22 @@ impl CohortGenerator for NeuralCandidate {
         cfg.sample_seeds = Some(seeds.to_vec());
         cfg.validate()?;
 
-        let (_, draws) = run_neural_bridge_in_memory(
+        let (manifest, draws) = crate::neural::run_neural_bridge_in_memory_with_options(
             &fitted.training_rows,
             &cfg,
             seeds,
             self.bridge_script.as_deref(),
+            fitted.row_groups.as_deref(),
+            Some(&fitted.variable_order),
         )?;
+        if let Ok(mut guard) = self.last_manifest.lock() {
+            *guard = serde_json::to_value(&manifest).ok();
+        }
         Ok(draws)
+    }
+
+    fn last_run_metadata(&self) -> Option<serde_json::Value> {
+        self.last_manifest.lock().ok().and_then(|g| g.clone())
     }
 }
 
@@ -1491,6 +2116,8 @@ mod tests {
                     task_name: "favorable_ vs_unfavorable_mrs".into(),
                     predictor: "ha_wfns".into(),
                     additional_predictors: vec!["intervention".into()],
+                    lr_predictors: vec![],
+                    l2_lambda: 1.0,
                     target: "fup_mrs".into(),
                     positive_values: vec!["3".into(), "4".into(), "5".into(), "6".into()],
                     negative_values: vec!["0".into(), "1".into(), "2".into()],
@@ -1598,6 +2225,8 @@ mod tests {
             task_name: "bad_task".into(),
             predictor: "ha_wfns".into(),
             additional_predictors: vec![],
+            lr_predictors: vec![],
+            l2_lambda: 1.0,
             target: "fup_mrs".into(),
             positive_values: vec!["NA".into()],
             negative_values: vec!["1".into()],
@@ -1736,6 +2365,8 @@ mod tests {
                 Row::from_pairs([("a", "0"), ("b", "0"), ("c", "0")]),
                 Row::from_pairs([("a", "1"), ("b", "1"), ("c", "1")]),
             ],
+            row_groups: None,
+            mask_strata: None,
         };
         let sparse_res = interaction
             .sample_batch_with_backoffs(&sparse_model, 200, &[7, 11])
@@ -1857,6 +2488,7 @@ mod tests {
                 ..Default::default()
             },
             bridge_script: None,
+            last_manifest: Default::default(),
         };
 
         let empty_rows: Vec<Row> = Vec::new();
@@ -1876,6 +2508,7 @@ mod tests {
                 ..Default::default()
             },
             bridge_script: None,
+            last_manifest: Default::default(),
         };
         assert_eq!(tvae.fit(&training_rows).unwrap().candidate_name, "neural-tvae");
 
@@ -1902,6 +2535,8 @@ mod tests {
                     task_name: "fictional_group_outcome".into(),
                     predictor: "group".into(),
                     additional_predictors: vec![],
+                    lr_predictors: vec![],
+                    l2_lambda: 1.0,
                     target: "outcome".into(),
                     positive_values: vec!["yes".into()],
                     negative_values: vec!["no".into()],
@@ -1959,5 +2594,117 @@ mod tests {
                 assert!(seed_metric.utility_brier.is_some());
             }
         }
+    }
+
+    #[test]
+    fn public_example_yamls_and_interleaved_fit_isolation() {
+        // Validate tracked public YAML assets (no gitignored study_run/ compile-time dependency).
+        let rules: crate::row_coherence::RowCoherenceSpec = serde_yaml::from_str(include_str!(
+            "../../../examples/coherence_rules_neurovascular_v2.yaml"
+        ))
+        .unwrap();
+        assert_eq!(rules.schema_version, "1");
+        assert!(!rules.formula_rules.is_empty());
+
+        let bench: crate::benchmark_v2::BenchmarkSuiteConfig = serde_yaml::from_str(include_str!(
+            "../../../examples/benchmark_demo_neurovascular.yaml"
+        ))
+        .unwrap();
+        bench.validate().unwrap();
+        assert_eq!(bench.variable_order.len(), 50);
+
+        let comparison: CandidateComparisonConfig = serde_yaml::from_str(
+            r#"
+schema_version: "1"
+protocol_id: public-inline-validation
+contract_id: inline-contract-v1
+candidate_names: [forest, dag, interaction-dag, neural-ctgan, neural-tvae]
+split_fingerprint: public-inline-split
+sample_count_per_seed: 20
+seeds: [11, 22, 33, 44, 55]
+metrics:
+  marginal_tvd: true
+  pairwise_tvd: true
+  joint_tvd: true
+"#,
+        )
+        .unwrap();
+        comparison.validate().unwrap();
+        comparison.to_manifest().unwrap().validate().unwrap();
+
+        // Interleaved fit(A), fit(B), sample(A) must not contaminate model A's treatment-stratified masks.
+        let gen = ConfigurableGraphicalCandidate::new(
+            "idag-mask",
+            GraphicalMode::InteractionDag,
+            4,
+            MissingnessMode::ImputeThenReapplyMask,
+            false,
+        );
+        let rows_a = vec![
+            Row::from_pairs([("treatment_group", "SC"), ("okm", "NA"), ("x", "1.0")]),
+            Row::from_pairs([("treatment_group", "SC"), ("okm", "NA"), ("x", "2.0")]),
+            Row::from_pairs([("treatment_group", "FD"), ("okm", "B"), ("x", "3.0")]),
+            Row::from_pairs([("treatment_group", "FD"), ("okm", "C"), ("x", "4.0")]),
+        ];
+        let rows_b = vec![
+            Row::from_pairs([("treatment_group", "SC"), ("okm", "A"), ("x", "9.0")]),
+            Row::from_pairs([("treatment_group", "FD"), ("okm", "NA"), ("x", "8.0")]),
+        ];
+        let fit_a = gen.fit(&rows_a).unwrap();
+        let _fit_b = gen.fit(&rows_b).unwrap();
+        let out_a = gen.sample(&fit_a, 40, 17).unwrap();
+        for r in &out_a {
+            if r.get("treatment_group") == Some("SC") {
+                assert_eq!(r.get("okm"), Some("NA"), "SC mask from A must remain NA after fitting B");
+            }
+            if r.get("treatment_group") == Some("FD") {
+                assert_ne!(r.get("okm"), Some("NA"), "FD mask from A must remain observed after fitting B");
+            }
+        }
+    }
+
+    #[test]
+    fn marginal_bootstrap_configurable_and_patient_grouped_split() {
+        let mut rows = fictional_cohort(24, 1);
+        for (i, r) in rows.iter_mut().enumerate() {
+            r.fields.insert("pid".into(), format!("P{:02}", i / 2));
+        }
+        let (tr, rf) = in_memory_split_rows(&rows, 0.70, 42, Some("pid")).unwrap();
+        assert!(!tr[0].fields.contains_key("pid"));
+        assert!(!rf[0].fields.contains_key("pid"));
+        assert_eq!(tr.len() + rf.len(), 24);
+        assert!(tr.len() % 2 == 0 && rf.len() % 2 == 0);
+
+        let marg = MarginalCandidate;
+        let fm = marg.fit(&tr).unwrap();
+        let ms = marg.sample(&fm, 15, 11).unwrap();
+        assert_eq!(ms.len(), 15);
+
+        let boot = RowBootstrapCandidate;
+        let fb = boot.fit(&tr).unwrap();
+        let bs = boot.sample(&fb, 15, 11).unwrap();
+        assert!(bs.iter().all(|r| tr.contains(r)));
+
+        let abl = ConfigurableGraphicalCandidate::new(
+            "interaction-dag-imputed",
+            GraphicalMode::InteractionDag,
+            3,
+            MissingnessMode::NaiveImpute,
+            false,
+        );
+        let fa = abl.fit(&tr).unwrap();
+        let sa = abl.sample(&fa, 15, 11).unwrap();
+        assert!(sa.iter().all(|r| !token_is_missing(r.get("fup_mrs").unwrap())));
+
+        let mr = ConfigurableGraphicalCandidate::new(
+            "interaction-dag-imputed-mask-reapplied",
+            GraphicalMode::InteractionDag,
+            3,
+            MissingnessMode::ImputeThenReapplyMask,
+            false,
+        );
+        let fmr = mr.fit(&tr).unwrap();
+        let smr = mr.sample(&fmr, 25, 11).unwrap();
+        assert!(smr.iter().any(|r| token_is_missing(r.get("fup_mrs").unwrap())));
     }
 }

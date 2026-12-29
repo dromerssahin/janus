@@ -78,6 +78,19 @@ impl ForensicCohort {
         cohort_id: impl Into<String>,
         rows: &[crate::candidate::Row],
     ) -> Result<Self, Error> {
+        let empty = BTreeSet::new();
+        Self::from_candidate_rows_subset(cohort_id, rows, None, &empty)
+    }
+
+    /// Construct an in-memory [`ForensicCohort`] restricting to `subset_cols` (if supplied) and
+    /// treating any columns listed in `force_categorical` (e.g., binary numeric `sex`) as
+    /// canonicalized categorical strings instead of continuous variables.
+    pub fn from_candidate_rows_subset(
+        cohort_id: impl Into<String>,
+        rows: &[crate::candidate::Row],
+        subset_cols: Option<&[String]>,
+        force_categorical: &BTreeSet<String>,
+    ) -> Result<Self, Error> {
         let cohort_id = cohort_id.into();
         if cohort_id.trim().is_empty() {
             return Err(Error::Input("forensic cohort_id must not be empty".into()));
@@ -88,24 +101,41 @@ impl ForensicCohort {
             )));
         }
 
-        let columns: Vec<String> = rows[0].fields.keys().cloned().collect();
-        if columns.is_empty() {
+        let all_columns: Vec<String> = rows[0].fields.keys().cloned().collect();
+        if all_columns.is_empty() {
             return Err(Error::Input(format!(
                 "forensic cohort '{cohort_id}' rows must contain at least one column"
             )));
         }
         for row in rows.iter().skip(1) {
-            if row.fields.len() != columns.len()
-                || row.fields.keys().ne(columns.iter())
+            if row.fields.len() != all_columns.len()
+                || row.fields.keys().ne(all_columns.iter())
             {
                 return Err(Error::Input(format!(
                     "forensic cohort '{cohort_id}' has inconsistent row schemas"
                 )));
             }
         }
+        let columns: Vec<String> = match subset_cols {
+            Some(sub) => {
+                for c in sub {
+                    if !rows[0].fields.contains_key(c) {
+                        return Err(Error::Input(format!(
+                            "forensic cohort '{cohort_id}' missing subset column '{c}'"
+                        )));
+                    }
+                }
+                sub.to_vec()
+            }
+            None => all_columns,
+        };
 
         let mut is_numeric_col = Vec::with_capacity(columns.len());
         for col in &columns {
+            if force_categorical.contains(col) {
+                is_numeric_col.push(false);
+                continue;
+            }
             let mut all_numeric = true;
             let mut has_observed = false;
             for row in rows {
@@ -144,7 +174,8 @@ impl ForensicCohort {
                     let val = if crate::candidate::token_is_missing(trimmed) {
                         None
                     } else {
-                        Some(trimmed.to_string())
+                        let canon = crate::metrics::canonicalize_cell_token(trimmed);
+                        Some(canon)
                     };
                     categorical_fields.insert(col.clone(), val);
                 }
@@ -323,6 +354,20 @@ pub fn orchestrate_forensic_suite(
     reference: &ForensicCohort,
     seeds: &[u64],
 ) -> Result<ForensicManifest, Error> {
+    orchestrate_forensic_suite_with_options(training, generated, reference, seeds, true, None)
+}
+
+/// Extended forensic suite orchestrator supporting missingness-indicator ablation
+/// (`include_missing_indicators = false` yields an observed-values-only discriminator) and
+/// explicit categorical overrides (e.g., binary numeric indicators such as `sex`).
+pub fn orchestrate_forensic_suite_with_options(
+    training: &ForensicCohort,
+    generated: &ForensicCohort,
+    reference: &ForensicCohort,
+    seeds: &[u64],
+    include_missing_indicators: bool,
+    force_categorical: Option<&BTreeSet<String>>,
+) -> Result<ForensicManifest, Error> {
     training.validate_keys()?;
     generated.validate_keys()?;
     reference.validate_keys()?;
@@ -392,13 +437,17 @@ pub fn orchestrate_forensic_suite(
         });
     }
 
-    // Collect sorted variable names across cohorts.
+    // Collect sorted variable names across cohorts, honoring force_categorical overrides.
     let mut numeric_vars = BTreeSet::new();
     let mut categorical_vars = BTreeSet::new();
     for cohort in [training, generated, reference] {
         for row in &cohort.rows {
             for k in row.numeric_fields.keys() {
-                numeric_vars.insert(k.clone());
+                if force_categorical.is_some_and(|fc| fc.contains(k)) {
+                    categorical_vars.insert(k.clone());
+                } else {
+                    numeric_vars.insert(k.clone());
+                }
             }
             for k in row.categorical_fields.keys() {
                 categorical_vars.insert(k.clone());
@@ -409,20 +458,25 @@ pub fn orchestrate_forensic_suite(
     // 1. Statistical tests: Chi-squared for categorical variables, KS for continuous variables.
     let mut chi_squared_tests = Vec::new();
     for var in &categorical_vars {
-        let ref_vals: Vec<String> = reference
-            .rows
-            .iter()
-            .filter_map(|r| r.categorical_fields.get(var).and_then(|v| v.as_ref()))
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("NA"))
-            .collect();
-        let gen_vals: Vec<String> = generated
-            .rows
-            .iter()
-            .filter_map(|r| r.categorical_fields.get(var).and_then(|v| v.as_ref()))
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("NA"))
-            .collect();
+        let extract_cat = |cohort: &ForensicCohort| -> Vec<String> {
+            cohort
+                .rows
+                .iter()
+                .filter_map(|r| {
+                    if let Some(opt_s) = r.categorical_fields.get(var) {
+                        opt_s.as_ref().map(|s| s.trim().to_string())
+                    } else if let Some(Some(v)) = r.numeric_fields.get(var) {
+                        v.is_finite()
+                            .then(|| crate::metrics::canonicalize_cell_token(&format!("{v}")))
+                    } else {
+                        None
+                    }
+                })
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("NA"))
+                .collect()
+        };
+        let ref_vals = extract_cat(reference);
+        let gen_vals = extract_cat(generated);
         if !ref_vals.is_empty() && !gen_vals.is_empty() {
             chi_squared_tests.push(chi_squared_test(var, &ref_vals, &gen_vals)?);
         }
@@ -449,7 +503,10 @@ pub fn orchestrate_forensic_suite(
 
     let all_tests: Vec<&DistributionalTest> =
         chi_squared_tests.iter().chain(ks_tests.iter()).collect();
-    let min_p_value = all_tests.iter().map(|t| t.p_value).reduce(f64::min);
+    let p_vals: Vec<f64> = all_tests.iter().map(|t| t.p_value).collect();
+    let q_vals = crate::metrics::benjamini_hochberg_fdr(&p_vals);
+    let min_p_value = p_vals.iter().copied().filter(|p| p.is_finite()).reduce(f64::min);
+    let min_q_value = q_vals.iter().copied().filter(|q| q.is_finite()).reduce(f64::min);
     let mean_effect_size = if all_tests.is_empty() {
         None
     } else {
@@ -457,12 +514,13 @@ pub fn orchestrate_forensic_suite(
     };
 
     // 2. Build standardized feature matrices anchored on the training cohort.
-    let (ref_features, gen_features) = build_standardized_features(
+    let (ref_features, gen_features) = build_standardized_features_with_options(
         training,
         reference,
         generated,
         &numeric_vars,
         &categorical_vars,
+        include_missing_indicators,
     )?;
 
     // 3. Run ML discriminators (Logistic Regression & Random Forest) for each seed.
@@ -493,7 +551,7 @@ pub fn orchestrate_forensic_suite(
 
     let is_discriminable = lr_agg.mean_auc_roc >= 0.60
         || rf_agg.mean_auc_roc >= 0.60
-        || min_p_value.is_some_and(|p| p < 0.01);
+        || min_q_value.is_some_and(|q| q < 0.05);
     let outcome = if is_discriminable {
         ForensicOutcome::Discriminable
     } else {
@@ -558,25 +616,48 @@ fn aggregate_classifier_metrics(metrics: &[&DiscriminatorMetrics]) -> AggregateC
 const MISSING_CATEGORICAL_LEVEL: &str = "__JANUS_MISSING__";
 
 fn extract_categorical_level(row: &ForensicRow, var: &str) -> Option<String> {
-    match row.categorical_fields.get(var) {
-        Some(Some(val)) => {
+    if let Some(opt_val) = row.categorical_fields.get(var) {
+        return opt_val.as_deref().and_then(|val| {
             let trimmed = val.trim();
             if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("NA") {
                 None
             } else {
                 Some(trimmed.to_string())
             }
-        }
-        _ => None,
+        });
     }
+    row.numeric_fields
+        .get(var)
+        .and_then(|v| *v)
+        .filter(|v| v.is_finite())
+        .map(|v| crate::metrics::canonicalize_cell_token(&format!("{v}")))
 }
 
+#[cfg(test)]
 fn build_standardized_features(
     training: &ForensicCohort,
     reference: &ForensicCohort,
     generated: &ForensicCohort,
     numeric_vars: &BTreeSet<String>,
     categorical_vars: &BTreeSet<String>,
+) -> Result<(Array2<f64>, Array2<f64>), Error> {
+    build_standardized_features_with_options(
+        training,
+        reference,
+        generated,
+        numeric_vars,
+        categorical_vars,
+        true,
+    )
+}
+
+fn build_standardized_features_with_options(
+    training: &ForensicCohort,
+    reference: &ForensicCohort,
+    generated: &ForensicCohort,
+    numeric_vars: &BTreeSet<String>,
+    categorical_vars: &BTreeSet<String>,
+    include_missing_indicators: bool,
 ) -> Result<(Array2<f64>, Array2<f64>), Error> {
     let num_list: Vec<String> = numeric_vars.iter().cloned().collect();
 
@@ -596,7 +677,7 @@ fn build_standardized_features(
                 }
             }
         }
-        if has_missing {
+        if include_missing_indicators && has_missing {
             levels.insert(MISSING_CATEGORICAL_LEVEL.to_string());
         }
         // Drop first level as reference category to prevent exact collinearity.
@@ -628,17 +709,19 @@ fn build_standardized_features(
             stds[col_idx] = if std > 1e-9 { std } else { 1.0 };
         }
 
-        let has_missing = [training, reference, generated].iter().any(|cohort| {
-            cohort.rows.iter().any(|row| {
-                row.numeric_fields
-                    .get(var)
-                    .and_then(|v| *v)
-                    .filter(|v| v.is_finite())
-                    .is_none()
-            })
-        });
-        if has_missing {
-            numeric_missing_indices.push(col_idx);
+        if include_missing_indicators {
+            let has_missing = [training, reference, generated].iter().any(|cohort| {
+                cohort.rows.iter().any(|row| {
+                    row.numeric_fields
+                        .get(var)
+                        .and_then(|v| *v)
+                        .filter(|v| v.is_finite())
+                        .is_none()
+                })
+            });
+            if has_missing {
+                numeric_missing_indices.push(col_idx);
+            }
         }
     }
 
@@ -676,7 +759,11 @@ fn build_standardized_features(
             }
             for (var, level) in &cat_levels {
                 let observed = extract_categorical_level(row, var);
-                let row_level = observed.as_deref().unwrap_or(MISSING_CATEGORICAL_LEVEL);
+                let row_level = match (observed.as_deref(), include_missing_indicators) {
+                    (Some(s), _) => s,
+                    (None, true) => MISSING_CATEGORICAL_LEVEL,
+                    (None, false) => "",
+                };
                 data.push(if row_level == level { 1.0 } else { 0.0 });
             }
         }
@@ -820,7 +907,64 @@ fn build_cart_tree(
     }
 }
 
-/// Train an in-memory Logistic Regression discriminator (80/20 split, fixed seed) on numeric features.
+/// Train an in-memory Logistic Regression discriminator (duplicate-grouped 80/20 split, fixed seed).
+fn group_aware_stratified_split_indices(
+    combined_x: &Array2<f64>,
+    labels: &[usize],
+    rng: &mut StdRng,
+) -> (Vec<usize>, Vec<usize>) {
+    let mut groups_0: std::collections::BTreeMap<Vec<u64>, Vec<usize>> = std::collections::BTreeMap::new();
+    let mut groups_1: std::collections::BTreeMap<Vec<u64>, Vec<usize>> = std::collections::BTreeMap::new();
+    for (i, &lbl) in labels.iter().enumerate() {
+        let key: Vec<u64> = combined_x
+            .row(i)
+            .iter()
+            .map(|&v| if v == 0.0 { 0.0_f64.to_bits() } else { v.to_bits() })
+            .collect();
+        if lbl == 0 {
+            groups_0.entry(key).or_default().push(i);
+        } else {
+            groups_1.entry(key).or_default().push(i);
+        }
+    }
+    let split_class = |gmap: std::collections::BTreeMap<Vec<u64>, Vec<usize>>, rng: &mut StdRng| -> (Vec<usize>, Vec<usize>) {
+        let mut gvecs: Vec<Vec<usize>> = gmap.into_values().collect();
+        gvecs.shuffle(rng);
+        let total: usize = gvecs.iter().map(Vec::len).sum();
+        if gvecs.len() < 2 || total < 2 {
+            // Degenerate single unique pattern: keep all in one split fallback via row split.
+            let mut flat: Vec<usize> = gvecs.into_iter().flatten().collect();
+            flat.shuffle(rng);
+            let t = ((flat.len() as f64) * 0.8).round() as usize;
+            let t = t.clamp(1, flat.len().saturating_sub(1).max(1));
+            return (flat[..t].to_vec(), flat[t..].to_vec());
+        }
+        let target_train = ((total as f64) * 0.8).round() as usize;
+        let mut tr = Vec::new();
+        let mut te = Vec::new();
+        for (gi, g) in gvecs.into_iter().enumerate() {
+            if gi == 0 || (tr.len() + g.len() <= target_train && !te.is_empty()) || (tr.len() < target_train && te.len() >= total.saturating_sub(target_train)) {
+                tr.extend(g);
+            } else if te.is_empty() {
+                te.extend(g);
+            } else if tr.len() < target_train {
+                tr.extend(g);
+            } else {
+                te.extend(g);
+            }
+        }
+        (tr, te)
+    };
+    let (tr0, te0) = split_class(groups_0, rng);
+    let (tr1, te1) = split_class(groups_1, rng);
+    let mut train_idx = tr0;
+    train_idx.extend(tr1);
+    let mut test_idx = te0;
+    test_idx.extend(te1);
+    (train_idx, test_idx)
+}
+
+/// Train an in-memory Logistic Regression discriminator (duplicate-grouped 80/20 split, fixed seed).
 /// Label: 0 = reference (real), 1 = generated (synthetic).
 pub fn train_logistic_discriminator(
     real_features: &Array2<f64>,
@@ -845,25 +989,19 @@ pub fn train_logistic_discriminator(
     labels.extend(std::iter::repeat_n(0usize, n_real));
     labels.extend(std::iter::repeat_n(1usize, n_synth));
 
-    let mut indices: Vec<usize> = (0..total).collect();
     let mut rng = StdRng::seed_from_u64(seed);
-    indices.shuffle(&mut rng);
-
-    let n_train = ((total as f64) * 0.8).round() as usize;
-    let n_train = n_train.clamp(1, total.saturating_sub(1));
-    let n_test = total - n_train;
+    let (train_idx, test_idx) = group_aware_stratified_split_indices(&combined_x, &labels, &mut rng);
+    let n_train = train_idx.len();
+    let n_test = test_idx.len();
     if n_test == 0 {
         return Err(Error::Input(
             "logistic regression discriminator requires at least 2 samples for 80/20 split".into(),
         ));
     }
 
-    let train_idx = &indices[..n_train];
-    let test_idx = &indices[n_train..];
-
-    let x_train = combined_x.select(Axis(0), train_idx);
+    let x_train = combined_x.select(Axis(0), &train_idx);
     let y_train = Array1::from_iter(train_idx.iter().map(|&i| labels[i]));
-    let x_test = combined_x.select(Axis(0), test_idx);
+    let x_test = combined_x.select(Axis(0), &test_idx);
     let y_test: Vec<usize> = test_idx.iter().map(|&i| labels[i]).collect();
 
     let train_ds = Dataset::new(x_train, y_train);
@@ -947,25 +1085,19 @@ pub fn train_random_forest_discriminator(
     labels.extend(std::iter::repeat_n(0usize, n_real));
     labels.extend(std::iter::repeat_n(1usize, n_synth));
 
-    let mut indices: Vec<usize> = (0..total).collect();
     let mut rng = StdRng::seed_from_u64(seed);
-    indices.shuffle(&mut rng);
-
-    let n_train = ((total as f64) * 0.8).round() as usize;
-    let n_train = n_train.clamp(1, total.saturating_sub(1));
-    let n_test = total - n_train;
+    let (train_idx, test_idx) = group_aware_stratified_split_indices(&combined_x, &labels, &mut rng);
+    let n_train = train_idx.len();
+    let n_test = test_idx.len();
     if n_test == 0 {
         return Err(Error::Input(
             "random forest discriminator requires at least 2 samples for 80/20 split".into(),
         ));
     }
 
-    let train_idx = &indices[..n_train];
-    let test_idx = &indices[n_train..];
-
-    let x_train = combined_x.select(Axis(0), train_idx);
+    let x_train = combined_x.select(Axis(0), &train_idx);
     let y_train: Vec<usize> = train_idx.iter().map(|&i| labels[i]).collect();
-    let x_test = combined_x.select(Axis(0), test_idx);
+    let x_test = combined_x.select(Axis(0), &test_idx);
     let y_test: Vec<usize> = test_idx.iter().map(|&i| labels[i]).collect();
 
     let n_trees = 25usize;
@@ -1026,33 +1158,8 @@ pub fn train_random_forest_discriminator(
 }
 
 fn compute_auc_roc(scores: &[f64], labels: &[usize]) -> f64 {
-    let n_pos = labels.iter().filter(|&&y| y == 1).count() as f64;
-    let n_neg = labels.iter().filter(|&&y| y == 0).count() as f64;
-    if n_pos == 0.0 || n_neg == 0.0 || scores.len() != labels.len() {
-        return 0.5;
-    }
-
-    let mut pairs: Vec<(f64, usize)> = scores.iter().copied().zip(labels.iter().copied()).collect();
-    pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
-
-    let mut tp = 0.0;
-    let mut fp = 0.0;
-    let mut prev_tp = 0.0;
-    let mut prev_fp = 0.0;
-    let mut auc = 0.0;
-
-    for (_, label) in pairs {
-        if label == 1 {
-            tp += 1.0;
-        } else {
-            fp += 1.0;
-        }
-        auc += (fp - prev_fp) * (tp + prev_tp) / 2.0;
-        prev_tp = tp;
-        prev_fp = fp;
-    }
-
-    auc / (n_pos * n_neg)
+    let y_u8: Vec<u8> = labels.iter().map(|&y| u8::from(y == 1)).collect();
+    crate::metrics::compute_roc_auc(&y_u8, scores).unwrap_or(0.5)
 }
 
 #[cfg(test)]
@@ -1337,7 +1444,7 @@ mod tests {
 
         assert_eq!(
             cohort.rows[0].categorical_fields.get("grade"),
-            Some(&Some("high".to_string()))
+            Some(&Some("OBS:high".to_string()))
         );
         assert_eq!(cohort.rows[1].categorical_fields.get("grade"), Some(&None));
         assert_eq!(cohort.rows[2].categorical_fields.get("grade"), Some(&None));
@@ -1401,5 +1508,75 @@ mod tests {
         let rf = manifest.aggregate_metrics.random_forest.as_ref().unwrap();
         assert!(lr.mean_auc_roc > 0.9, "expected LR AUC > 0.9, got {}", lr.mean_auc_roc);
         assert!(rf.mean_auc_roc > 0.9, "expected RF AUC > 0.9, got {}", rf.mean_auc_roc);
+    }
+
+    #[test]
+    fn compute_auc_roc_is_tie_aware_and_order_invariant() {
+        let scores = [0.5, 0.5, 0.5, 0.5];
+        assert!((compute_auc_roc(&scores, &[0, 0, 1, 1]) - 0.5).abs() < 1e-12);
+        assert!((compute_auc_roc(&scores, &[1, 1, 0, 0]) - 0.5).abs() < 1e-12);
+        assert!((compute_auc_roc(&scores, &[1, 0, 1, 0]) - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn observed_only_mode_omits_missingness_indicators() {
+        let mut train_rows = Vec::new();
+        let mut ref_rows = Vec::new();
+        let mut gen_rows = Vec::new();
+        for idx in 0..30 {
+            train_rows.push(ForensicRow {
+                patient_key: format!("oo-tr-{idx:03}"),
+                numeric_fields: BTreeMap::from([("x".into(), Some(0.0))]),
+                categorical_fields: BTreeMap::new(),
+            });
+            ref_rows.push(ForensicRow {
+                patient_key: format!("oo-rf-{idx:03}"),
+                numeric_fields: BTreeMap::from([("x".into(), Some(0.0))]),
+                categorical_fields: BTreeMap::new(),
+            });
+            gen_rows.push(ForensicRow {
+                patient_key: format!("oo-gn-{idx:03}"),
+                numeric_fields: BTreeMap::from([("x".into(), None)]),
+                categorical_fields: BTreeMap::new(),
+            });
+        }
+        let tr = ForensicCohort::new("oo-tr", train_rows);
+        let rf = ForensicCohort::new("oo-rf", ref_rows);
+        let gn = ForensicCohort::new("oo-gn", gen_rows);
+        let num_vars = BTreeSet::from(["x".to_string()]);
+        let cat_vars = BTreeSet::new();
+        let (rx, gx) =
+            build_standardized_features_with_options(&tr, &rf, &gn, &num_vars, &cat_vars, false)
+                .unwrap();
+        assert_eq!(rx.ncols(), 1);
+        assert_eq!(gx.ncols(), 1);
+        assert_eq!(rx[[0, 0]], 0.0);
+        assert_eq!(gx[[0, 0]], 0.0);
+    }
+
+    #[test]
+    fn group_aware_split_keeps_identical_feature_vectors_together() {
+        let mut mat = Array2::<f64>::zeros((20, 2));
+        let mut labels = Vec::with_capacity(20);
+        for i in 0..20 {
+            let group = (i / 2) as f64;
+            mat[[i, 0]] = group;
+            mat[[i, 1]] = if i % 4 < 2 { 0.0 } else { 1.0 };
+            labels.push(usize::from(i >= 10));
+        }
+        let mut rng = StdRng::seed_from_u64(42);
+        let (tr, te) = group_aware_stratified_split_indices(&mat, &labels, &mut rng);
+        assert!(!tr.is_empty() && !te.is_empty());
+        let row_key = |idx: usize| -> Vec<u64> {
+            mat.row(idx).iter().map(|v| v.to_bits()).collect()
+        };
+        let tr_keys: BTreeSet<(usize, Vec<u64>)> =
+            tr.iter().map(|&i| (labels[i], row_key(i))).collect();
+        for &i in &te {
+            assert!(
+                !tr_keys.contains(&(labels[i], row_key(i))),
+                "duplicate vector leaked across discriminator train/test split"
+            );
+        }
     }
 }

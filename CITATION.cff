@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+message: "If you use Janus in your research, please cite it using the metadata below."
+title: "Janus: A Contract-Driven, Zero-Disk Multi-Axis Auditing Architecture for Synthetic Clinical Cohorts"
+authors:
+  - family-names: "Sahin"
+    given-names: "Omer Selcuk"
+    orcid: "https://orcid.org/0000-0003-2378-9537"
+    affiliation: "Department of Neurosurgery, Ankara Etlik City Hospital, Ankara, Türkiye"
+  - family-names: "Dinc"
+    given-names: "Samet"
+    affiliation: "Department of Neurosurgery, Ankara Etlik City Hospital, Ankara, Türkiye"
+  - family-names: "Kayikci"
+    given-names: "Engin"
+    affiliation: "Department of Neurosurgery, Faculty of Medicine, Muğla Sıtkı Koçman University, Muğla, Türkiye"
+version: 0.2.0
+date-released: 2026-12-29
+license: Apache-2.0
+repository-code: "https://github.com/dromerssahin/janus"
+url: "https://github.com/dromerssahin/janus"
+keywords:
+  - synthetic clinical cohorts
+  - intracranial aneurysm
+  - coherence auditing
+  - membership inference
+  - zero-disk IPC
+  - bounded-claim governance

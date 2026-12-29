@@ -441,6 +441,144 @@ class NeuralBridgeTests(unittest.TestCase):
                             parsed = float(val)
                             self.assertNotEqual(parsed, 0.0)
 
+    def test_v020_stdio_baselines_and_tuned_models_zero_disk_and_deterministic(self) -> None:
+        columns = ["age", "score", "cat", "all_na"]
+        rows = [
+            [str(25 + i), f"{1.5 + (i % 7) * 0.4:.2f}", "a" if i % 2 == 0 else ("NA" if i % 5 == 0 else "b"), "NA"]
+            for i in range(20)
+        ]
+        # Inject numeric NA on 4 rows
+        for idx in (3, 7, 11, 15):
+            rows[idx][1] = "NA"
+        bridge_path = SCRIPTS_DIR / "neural_bridge.py"
+
+        for model_type, model_cfg in (
+            ("gaussian-copula", {"model_type": "gaussian-copula", "epochs": 1, "batch_size": 10}),
+            ("cart-synthpop", {"model_type": "cart-synthpop", "epochs": 1, "batch_size": 10}),
+            (
+                "ctgan-tuned",
+                {"model_type": "ctgan-tuned", "epochs": 2, "inner_epochs": 1, "batch_size": 10},
+            ),
+            (
+                "tvae-tuned",
+                {"model_type": "tvae-tuned", "epochs": 2, "inner_epochs": 1, "batch_size": 10},
+            ),
+        ):
+            payload = {
+                "config": model_cfg,
+                "fit_seed": 23,
+                "sample_seeds": [11, 22],
+                "n_samples": 14,
+                "columns": columns,
+                "rows": rows,
+            }
+            outputs = []
+            for _ in range(2):
+                with tempfile.TemporaryDirectory() as tmp:
+                    proc = subprocess.run(
+                        [sys.executable, str(bridge_path), "--stdio"],
+                        input=json.dumps(payload),
+                        text=True,
+                        capture_output=True,
+                        cwd=tmp,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 0, msg=f"{model_type} failed: {proc.stderr}")
+                    self.assertEqual(list(Path(tmp).iterdir()), [], f"{model_type} wrote files to disk")
+                    outputs.append(json.loads(proc.stdout))
+
+            self.assertEqual(outputs[0]["manifest"]["model_type"], model_type)
+            self.assertEqual(outputs[0]["manifest"]["artifacts"], [])
+            self.assertEqual(outputs[0]["draws"], outputs[1]["draws"], f"{model_type} non-deterministic")
+            if model_type in ("ctgan-tuned", "tvae-tuned"):
+                hp = outputs[0]["manifest"]["hyperparameters"]
+                self.assertEqual(hp["tuning_protocol"], "row_80_20_inner_split")
+                self.assertEqual(hp["inner_objective"], "mean_std_w1_plus_cat_and_missing_jsd")
+                self.assertEqual(len(hp["inner_tuning_trials"]), 4)
+            for seed_key in ("11", "22"):
+                self.assertEqual(len(outputs[0]["draws"][seed_key]), 14)
+                for row in outputs[0]["draws"][seed_key]:
+                    self.assertEqual(row["all_na"], "NA")
+                    self.assertIn(row["cat"], {"a", "b", "NA"})
+
+    def test_stdio_malformed_json_returns_nonzero_exit(self) -> None:
+        bridge_path = SCRIPTS_DIR / "neural_bridge.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.run(
+                [sys.executable, str(bridge_path), "--stdio"],
+                input="{not valid json",
+                text=True,
+                capture_output=True,
+                cwd=tmp,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_copula_observed_only_no_median_spike_and_int_formatting(self) -> None:
+        columns = ["age", "sparse_val", "cat"]
+        rows = []
+        for i in range(40):
+            sv = "NA" if i < 30 else f"{1.0 + (i - 30) * 0.7:.2f}"  # 75% missing!
+            rows.append([str(40 + i), sv, "A" if i % 2 == 0 else "B"])
+        draws, params, _ = neural_bridge._fit_and_sample_gaussian_copula(
+            columns, rows, None, n_samples=200, fit_seed=7, sample_seeds=[11]
+        )
+        self.assertFalse(params["median_preimputation"])
+        obs_vals = [float(r["sparse_val"]) for r in draws[11] if r["sparse_val"] != "NA"]
+        self.assertGreater(len(obs_vals), 10)
+        # No median spike: most common observed value must be far below 50%.
+        _, top_cnt = max(
+            ((v, obs_vals.count(v)) for v in set(obs_vals)), key=lambda x: x[1]
+        )
+        self.assertLess(top_cnt / len(obs_vals), 0.50)
+        # Integer column must not emit ".0" suffix.
+        for r in draws[11]:
+            if r["age"] != "NA":
+                self.assertNotIn(".", r["age"])
+
+    def test_cart_synthpop_indicator_first_observed_only_and_int_formatting(self) -> None:
+        columns = ["grp", "age", "sparse_val"]
+        rows = []
+        for i in range(40):
+            sv = "NA" if i < 28 else f"{10.0 + (i - 28) * 1.5:.2f}"  # 70% missing!
+            rows.append(["FD" if i % 2 == 0 else "SC", str(35 + i), sv])
+        obs_pool_real = {float(r[2]) for r in rows if r[2] != "NA"}
+        draws, params, _ = neural_bridge._fit_and_sample_cart_synthpop(
+            columns, rows, None, n_samples=150, fit_seed=9, sample_seeds=[13], variable_order=columns
+        )
+        self.assertTrue(params["indicator_before_numeric"])
+        self.assertTrue(params["numeric_fit_observed_only"])
+        for r in draws[13]:
+            if r["age"] != "NA":
+                self.assertNotIn(".", r["age"])
+            if r["sparse_val"] != "NA":
+                self.assertIn(round(float(r["sparse_val"]), 2), obs_pool_real)
+
+    def test_tvae_tuned_patient_grouped_inner_split_zero_overlap(self) -> None:
+        columns = ["age", "score", "cat"]
+        rows = [
+            [str(30 + i), f"{2.0 + (i % 5) * 0.5:.2f}", "X" if i % 2 == 0 else "Y"]
+            for i in range(24)
+        ]
+        # 12 unique patients, each with 2 procedures
+        groups = [f"G{i // 2}" for i in range(24)]
+        draws, params, _ = neural_bridge._fit_and_sample_tuned_neural(
+            "tvae-tuned",
+            columns,
+            rows,
+            None,
+            {"epochs": 2, "inner_epochs": 1, "batch_size": 10},
+            fit_seed=5,
+            sample_seeds=[17],
+            n_samples=12,
+            row_groups=groups,
+        )
+        self.assertEqual(params["tuning_protocol"], "patient_grouped_80_20_inner_split")
+        self.assertEqual(params["inner_group_overlap"], 0)
+        self.assertEqual(params["n_configs_evaluated"], 4)
+        self.assertEqual(len(draws[17]), 12)
+
 
 if __name__ == "__main__":
     unittest.main()

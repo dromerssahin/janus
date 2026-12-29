@@ -6,19 +6,44 @@ use std::{
 };
 use thiserror::Error;
 
+pub mod benchmark_v2;
 pub mod candidate;
 pub mod coherence;
 pub mod forensic;
 pub mod forensic_workflow;
+pub mod metrics;
 pub mod neural;
+pub mod privacy;
 pub mod review;
+pub mod row_coherence;
 
+pub use benchmark_v2::{
+    run_benchmark_suite, BenchmarkDrawRecord, BenchmarkSuiteConfig, BenchmarkSuiteManifest,
+    CandidateBenchmarkSummary, CandidatePairedContrasts, RealVsRealNullSummary,
+};
 pub use candidate::{
-    compare_candidates, token_is_missing, AggregateComparisonManifest, BatchSampleResult,
-    CandidateAggregateSummary, CandidateComparisonConfig, CandidateMetricsConfig,
-    CandidateSeedMetrics, CohortGenerator, ComparisonDenominators, DagCandidate, FittedModel,
-    ForestCandidate, InteractionDagCandidate, NeuralCandidate, Row, UtilityBrierConfig,
+    compare_candidates, in_memory_split_rows, in_memory_split_rows_with_groups, token_is_missing,
+    AggregateComparisonManifest, BatchSampleResult, CandidateAggregateSummary,
+    CandidateComparisonConfig, CandidateMetricsConfig, CandidateSeedMetrics, CohortGenerator,
+    ComparisonDenominators, ConfigurableGraphicalCandidate, DagCandidate, FittedModel,
+    ForestCandidate, GraphicalMode, InteractionDagCandidate, MarginalCandidate, MissingnessMode,
+    NeuralCandidate, Row, RowBootstrapCandidate, SplitGroupAudit, UtilityBrierConfig,
     UtilityBrierSummary,
+};
+pub use metrics::{
+    benjamini_hochberg_fdr, canonicalize_cell_token, categorical_tvd_and_jsd,
+    compute_correlation_matrix_error, compute_extended_utility, compute_multivariable_lr_utility,
+    compute_roc_auc, rbf_mmd_squared, standardized_wasserstein_1d, summarize_ci95,
+    summarize_ci95_resampled, summarize_paired_contrast, suppress_small_counts, wasserstein_1d,
+    CorrelationMatrixError, ExtendedUtilityMetrics, PairedContrastSummary, SummaryCi95,
+    SuppressedCounts,
+};
+pub use privacy::{audit_empirical_privacy, PrivacyAuditConfig, PrivacyAuditReport};
+pub use row_coherence::{
+    apply_deterministic_derivations, apply_deterministic_derivations_with_audit,
+    audit_row_coherence, ConditionalEqualityRule, ConditionalPresenceRule, DerivationAuditSummary,
+    DuplicateRule, FormulaKind, FormulaRule, MappingRule, MissingParityRule, RowCoherenceReport,
+    RowCoherenceSpec, RuleDerivationCounts, RuleViolationSummary, SoftOp, SoftPlausibilityRule,
 };
 pub use coherence::{
     audit_reproducibility, cargo_lock_sha256, compare_survival_curves, compute_kaplan_meier,
@@ -30,10 +55,11 @@ pub use coherence::{
     ValidationFailure, ValidationReport,
 };
 pub use forensic_workflow::{
-    orchestrate_forensic_suite, train_logistic_discriminator, train_random_forest_discriminator,
-    AggregateClassifierMetrics, DiscriminatorType, ForensicAggregateMetrics, ForensicCohort,
-    ForensicEnvironment, ForensicFingerprints, ForensicManifest, ForensicOutcome, ForensicRow,
-    SeedDiscriminatorMetrics, MINIMUM_FORENSIC_COHORT_ROWS,
+    orchestrate_forensic_suite, orchestrate_forensic_suite_with_options,
+    train_logistic_discriminator, train_random_forest_discriminator, AggregateClassifierMetrics,
+    DiscriminatorType, ForensicAggregateMetrics, ForensicCohort, ForensicEnvironment,
+    ForensicFingerprints, ForensicManifest, ForensicOutcome, ForensicRow, SeedDiscriminatorMetrics,
+    MINIMUM_FORENSIC_COHORT_ROWS,
 };
 pub use neural::GeneratorKind;
 

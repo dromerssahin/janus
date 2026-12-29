@@ -22,13 +22,17 @@ pub enum GeneratorKind {
     Neural,
 }
 
-/// Supported neural tabular model architectures in `scripts/neural_bridge.py`.
+/// Supported neural and Python `--stdio` tabular model architectures in `scripts/neural_bridge.py`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum NeuralModelType {
     #[default]
     Ctgan,
     Tvae,
+    CtganTuned,
+    TvaeTuned,
+    GaussianCopula,
+    CartSynthpop,
 }
 
 fn default_epochs() -> usize {
@@ -101,6 +105,8 @@ pub struct NeuralGeneratorConfig {
     pub fit_seed: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_seeds: Option<Vec<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inner_epochs: Option<usize>,
 }
 
 impl Default for NeuralGeneratorConfig {
@@ -127,6 +133,7 @@ impl Default for NeuralGeneratorConfig {
             cuda: None,
             fit_seed: None,
             sample_seeds: None,
+            inner_epochs: None,
         }
     }
 }
@@ -166,6 +173,13 @@ impl NeuralGeneratorConfig {
                     "CTGAN requires pac > 0 and batch_size ({}) divisible by pac ({pac})",
                     self.batch_size
                 )));
+            }
+        }
+        if let Some(inner_ep) = self.inner_epochs {
+            if inner_ep == 0 {
+                return Err(Error::Input(
+                    "neural generator inner_epochs must be > 0 when specified".into(),
+                ));
             }
         }
         Ok(())
@@ -321,11 +335,22 @@ pub fn run_neural_bridge(
         .map_err(|e| Error::Input(format!("failed to serialize neural config: {e}")))?;
     fs::write(&config_path, config_json)?;
 
-    let output = Command::new("uv")
-        .arg("run")
-        .arg("--project")
-        .arg(&project_root)
-        .arg(&script_path)
+    let venv_py = project_root.join(".venv/bin/python");
+    let mut cmd = if venv_py.is_file() {
+        let mut c = Command::new(venv_py);
+        c.arg(&script_path);
+        c
+    } else {
+        let mut c = Command::new("uv");
+        c.arg("run")
+            .arg("--offline")
+            .arg("--no-sync")
+            .arg("--project")
+            .arg(&project_root)
+            .arg(&script_path);
+        c
+    };
+    let output = cmd
         .arg("--input")
         .arg(input_data)
         .arg("--config")
@@ -474,6 +499,26 @@ pub fn run_neural_bridge_in_memory(
     sample_seeds: &[u64],
     bridge_script: Option<&Path>,
 ) -> Result<(NeuralBridgeManifest, BTreeMap<u64, Vec<Row>>), Error> {
+    run_neural_bridge_in_memory_with_options(
+        training_rows,
+        config,
+        sample_seeds,
+        bridge_script,
+        None,
+        None,
+    )
+}
+
+/// Extended in-memory bridge invocation supporting opaque patient-group IDs for grouped inner
+/// tuning (`row_groups`) and explicit clinical/temporal column ordering (`variable_order`).
+pub fn run_neural_bridge_in_memory_with_options(
+    training_rows: &[Row],
+    config: &NeuralGeneratorConfig,
+    sample_seeds: &[u64],
+    bridge_script: Option<&Path>,
+    row_groups: Option<&[String]>,
+    variable_order: Option<&[String]>,
+) -> Result<(NeuralBridgeManifest, BTreeMap<u64, Vec<Row>>), Error> {
     config.validate()?;
     if sample_seeds.is_empty() {
         return Err(Error::Input(
@@ -493,7 +538,7 @@ pub fn run_neural_bridge_in_memory(
                 .collect()
         })
         .collect();
-    let request = serde_json::json!({
+    let mut request = serde_json::json!({
         "config": config,
         "fit_seed": fit_seed,
         "sample_seeds": sample_seeds,
@@ -501,13 +546,36 @@ pub fn run_neural_bridge_in_memory(
         "columns": columns,
         "rows": rows_payload,
     });
+    if let Some(groups) = row_groups {
+        if groups.len() != training_rows.len() {
+            return Err(Error::Input(
+                "row_groups length must match training_rows length".into(),
+            ));
+        }
+        request["row_groups"] = serde_json::json!(groups);
+    }
+    if let Some(order) = variable_order {
+        if !order.is_empty() {
+            request["variable_order"] = serde_json::json!(order);
+        }
+    }
 
-    let mut child = Command::new("uv")
-        .arg("run")
-        .arg("--offline")
-        .arg("--project")
-        .arg(&project_root)
-        .arg(&script_path)
+    let venv_py = project_root.join(".venv/bin/python");
+    let mut cmd = if venv_py.is_file() {
+        let mut c = Command::new(venv_py);
+        c.arg(&script_path);
+        c
+    } else {
+        let mut c = Command::new("uv");
+        c.arg("run")
+            .arg("--offline")
+            .arg("--no-sync")
+            .arg("--project")
+            .arg(&project_root)
+            .arg(&script_path);
+        c
+    };
+    let mut child = cmd
         .arg("--stdio")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

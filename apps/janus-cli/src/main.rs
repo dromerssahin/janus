@@ -176,6 +176,45 @@ enum Cmd {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Audit individual-record algebraic, duplicate, procedural, and soft plausibility rules
+    AuditCoherence {
+        /// Path to input dataset (CSV or Parquet)
+        #[arg(long)]
+        input: PathBuf,
+        /// Path to RowCoherenceSpec (YAML or JSON)
+        #[arg(long)]
+        rules: PathBuf,
+        /// Also evaluate after deterministic contract-driven post-derivation
+        #[arg(long, default_value_t = false)]
+        apply_derivations: bool,
+        /// Suppress counts in 1..min_count (and complementary remainders) in emitted JSON
+        #[arg(long, default_value_t = 0)]
+        min_count_suppression: usize,
+        /// JSON output path (defaults to stdout)
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Run repeated in-memory multi-metric benchmark suite (v0.2.0)
+    BenchmarkSuite {
+        /// Path to BenchmarkSuiteConfig (YAML or JSON)
+        #[arg(long)]
+        config: PathBuf,
+        /// Path to complete source dataset (CSV or Parquet); split strictly in memory
+        #[arg(long)]
+        input: PathBuf,
+        /// Optional RowCoherenceSpec (YAML or JSON) for individual-record coherence auditing
+        #[arg(long)]
+        rules: Option<PathBuf>,
+        /// Optional patient grouping column name (dropped from model inputs after splitting)
+        #[arg(long)]
+        patient_id_column: Option<String>,
+        /// Optional override for scripts/neural_bridge.py path
+        #[arg(long)]
+        bridge_script: Option<PathBuf>,
+        /// Output directory for aggregate benchmark_manifest.json
+        #[arg(long)]
+        output: PathBuf,
+    },
     Run {
         study: PathBuf,
         fixture: PathBuf,
@@ -771,6 +810,89 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(1);
             }
         }
+        Cmd::AuditCoherence {
+            input,
+            rules,
+            apply_derivations,
+            min_count_suppression,
+            output,
+        } => {
+            let rows = load_candidate_rows(&input)?;
+            let spec: janus::RowCoherenceSpec = load(&rules)?;
+            let mut raw_report = janus::audit_row_coherence(&rows, &spec)?;
+            let payload = if apply_derivations {
+                let (derived, mut deriv_audit) =
+                    janus::apply_deterministic_derivations_with_audit(&rows, &spec)?;
+                let mut post_report = janus::audit_row_coherence(&derived, &spec)?;
+                if min_count_suppression > 1 {
+                    raw_report.suppress_small_cells(min_count_suppression);
+                    post_report.suppress_small_cells(min_count_suppression);
+                    deriv_audit.suppress_small_cells(min_count_suppression, rows.len());
+                }
+                serde_json::json!({
+                    "raw": raw_report,
+                    "post_derived": post_report,
+                    "derivation_audit": deriv_audit,
+                })
+            } else {
+                if min_count_suppression > 1 {
+                    raw_report.suppress_small_cells(min_count_suppression);
+                }
+                serde_json::to_value(&raw_report)?
+            };
+            let json = serde_json::to_string_pretty(&payload)?;
+            if let Some(out_path) = output {
+                if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&out_path, format!("{json}\n"))?;
+                println!("wrote {}", out_path.display());
+            } else {
+                println!("{json}");
+            }
+        }
+        Cmd::BenchmarkSuite {
+            config,
+            input,
+            rules,
+            patient_id_column,
+            bridge_script,
+            output,
+        } => {
+            if output.symlink_metadata().is_ok() {
+                return Err("output directory already exists".into());
+            }
+            let cfg: janus::BenchmarkSuiteConfig = load(&config)?;
+            cfg.validate()?;
+            let spec: Option<janus::RowCoherenceSpec> = rules.as_deref().map(load).transpose()?;
+            let all_rows = load_candidate_rows(&input)?;
+            let mut generators: Vec<Box<dyn janus::CohortGenerator>> =
+                Vec::with_capacity(cfg.candidate_names.len());
+            for name in &cfg.candidate_names {
+                generators.push(build_candidate_generator(
+                    name,
+                    None,
+                    bridge_script.as_deref(),
+                )?);
+            }
+            let refs: Vec<&dyn janus::CohortGenerator> =
+                generators.iter().map(|g| g.as_ref()).collect();
+            let manifest = janus::run_benchmark_suite(
+                &all_rows,
+                &refs,
+                &cfg,
+                spec.as_ref(),
+                patient_id_column.as_deref(),
+            )?;
+            write_artifacts(
+                &output,
+                &[(
+                    "benchmark_manifest.json",
+                    serde_json::to_string_pretty(&manifest)?,
+                )],
+            )?;
+            println!("wrote {}", output.display());
+        }
     }
     Ok(())
 }
@@ -928,7 +1050,7 @@ fn load_candidate_rows(path: &Path) -> Result<Vec<janus::Row>, Box<dyn std::erro
         return Ok(rows);
     }
 
-    let mut reader = csv::Reader::from_path(path)?;
+    let mut reader = csv::ReaderBuilder::new().flexible(true).from_path(path)?;
     let headers: Vec<String> = reader
         .headers()?
         .iter()
@@ -942,8 +1064,19 @@ fn load_candidate_rows(path: &Path) -> Result<Vec<janus::Row>, Box<dyn std::erro
     }
 
     let mut rows = Vec::new();
-    for record in reader.records() {
+    for (row_idx, record) in reader.records().enumerate() {
         let record = record?;
+        if record.len() > headers.len() || record.len() + 1 < headers.len() {
+            return Err(format!(
+                "dataset {} row {} has {} fields (expected {}, or {} with single omitted trailing empty field)",
+                path.display(),
+                row_idx + 1,
+                record.len(),
+                headers.len(),
+                headers.len() - 1
+            )
+            .into());
+        }
         let mut fields = BTreeMap::new();
         for (idx, header) in headers.iter().enumerate() {
             let raw = record.get(idx).unwrap_or("").trim().to_string();
@@ -1505,24 +1638,94 @@ fn build_candidate_generator(
     bridge_script: Option<&Path>,
 ) -> Result<Box<dyn janus::CohortGenerator>, Box<dyn std::error::Error>> {
     match name {
+        "marginal" => Ok(Box::new(janus::MarginalCandidate)),
+        "row-bootstrap" => Ok(Box::new(janus::RowBootstrapCandidate)),
         "forest" | "learned_binned_forest" => Ok(Box::new(janus::ForestCandidate)),
         "dag" | "learned_binned_dag" => Ok(Box::new(janus::DagCandidate)),
         "interaction-dag" | "interaction_binned_dag" => {
             Ok(Box::new(janus::InteractionDagCandidate))
         }
-        "neural" | "neural-ctgan" | "neural-tvae" | "experimental_neural" => {
+        "forest-bins3" => Ok(Box::new(janus::ConfigurableGraphicalCandidate::new(
+            "forest-bins3",
+            janus::GraphicalMode::Forest,
+            3,
+            janus::MissingnessMode::NativeExplicitNa,
+            false,
+        ))),
+        "forest-bins6" => Ok(Box::new(janus::ConfigurableGraphicalCandidate::new(
+            "forest-bins6",
+            janus::GraphicalMode::Forest,
+            6,
+            janus::MissingnessMode::NativeExplicitNa,
+            false,
+        ))),
+        "interaction-dag-bins3" => Ok(Box::new(janus::ConfigurableGraphicalCandidate::new(
+            "interaction-dag-bins3",
+            janus::GraphicalMode::InteractionDag,
+            3,
+            janus::MissingnessMode::NativeExplicitNa,
+            false,
+        ))),
+        "interaction-dag-bins6" => Ok(Box::new(janus::ConfigurableGraphicalCandidate::new(
+            "interaction-dag-bins6",
+            janus::GraphicalMode::InteractionDag,
+            6,
+            janus::MissingnessMode::NativeExplicitNa,
+            false,
+        ))),
+        "interaction-dag-ascii" => Ok(Box::new(janus::ConfigurableGraphicalCandidate::new(
+            "interaction-dag-ascii",
+            janus::GraphicalMode::InteractionDag,
+            4,
+            janus::MissingnessMode::NativeExplicitNa,
+            true,
+        ))),
+        "interaction-dag-imputed" => Ok(Box::new(janus::ConfigurableGraphicalCandidate::new(
+            "interaction-dag-imputed",
+            janus::GraphicalMode::InteractionDag,
+            4,
+            janus::MissingnessMode::NaiveImpute,
+            false,
+        ))),
+        "interaction-dag-imputed-mask-reapplied" => {
+            Ok(Box::new(janus::ConfigurableGraphicalCandidate::new(
+                "interaction-dag-imputed-mask-reapplied",
+                janus::GraphicalMode::InteractionDag,
+                4,
+                janus::MissingnessMode::ImputeThenReapplyMask,
+                false,
+            )))
+        }
+        "neural" | "neural-ctgan" | "neural-tvae" | "neural-ctgan-tuned" | "neural-tvae-tuned"
+        | "gaussian-copula" | "cart-synthpop" | "experimental_neural" => {
             let mut cfg = neural_config.cloned().unwrap_or_default();
-            if name == "neural-tvae" {
-                cfg.model_type = janus::neural::NeuralModelType::Tvae;
+            match name {
+                "neural-tvae" => cfg.model_type = janus::neural::NeuralModelType::Tvae,
+                "neural-ctgan-tuned" => {
+                    cfg.model_type = janus::neural::NeuralModelType::CtganTuned;
+                    cfg.batch_size = cfg.batch_size.min(40);
+                }
+                "neural-tvae-tuned" => {
+                    cfg.model_type = janus::neural::NeuralModelType::TvaeTuned;
+                    cfg.batch_size = cfg.batch_size.min(32);
+                }
+                "gaussian-copula" => {
+                    cfg.model_type = janus::neural::NeuralModelType::GaussianCopula;
+                }
+                "cart-synthpop" => {
+                    cfg.model_type = janus::neural::NeuralModelType::CartSynthpop;
+                }
+                _ => {}
             }
             cfg.validate()?;
             Ok(Box::new(janus::NeuralCandidate {
                 config: cfg,
                 bridge_script: bridge_script.map(Path::to_path_buf),
+                last_manifest: Default::default(),
             }))
         }
         other => Err(format!(
-            "unknown candidate generator '{other}'; expected one of: forest, learned_binned_forest, dag, learned_binned_dag, interaction-dag, interaction_binned_dag, neural, neural-ctgan, neural-tvae, experimental_neural"
+            "unknown candidate generator '{other}'; expected one of: marginal, row-bootstrap, forest, forest-bins3, forest-bins6, dag, interaction-dag, interaction-dag-bins3, interaction-dag-bins6, interaction-dag-ascii, interaction-dag-imputed, interaction-dag-imputed-mask-reapplied, gaussian-copula, cart-synthpop, neural-ctgan, neural-tvae, neural-ctgan-tuned, neural-tvae-tuned"
         )
         .into()),
     }
@@ -2018,6 +2221,27 @@ mod tests {
             .find(|t| t.variable_name == "score")
             .unwrap();
         assert_eq!(score_ks3.statistic, 0.0);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn load_candidate_rows_allows_single_trailing_missing_field_and_rejects_corrupt_rows() {
+        let dir = std::env::temp_dir().join(format!("janus-csv-flex-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let ok_path = dir.join("ok.csv");
+        fs::write(&ok_path, "a,b,c\n1,2,3\n4,5\n").unwrap();
+        let rows = load_candidate_rows(&ok_path).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].get("c"), Some(""));
+
+        let short_path = dir.join("short.csv");
+        fs::write(&short_path, "a,b,c\n1\n").unwrap();
+        assert!(load_candidate_rows(&short_path).is_err());
+
+        let long_path = dir.join("long.csv");
+        fs::write(&long_path, "a,b,c\n1,2,3,4\n").unwrap();
+        assert!(load_candidate_rows(&long_path).is_err());
 
         fs::remove_dir_all(dir).unwrap();
     }

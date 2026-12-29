@@ -1,0 +1,155 @@
+schema_version: "1"
+contract_id: aneurysm-stent-hemodynamics-fictional-demo-v2
+
+duplicate_rules:
+  - id: dup_prox_diameter_change_pct
+    col_a: prox_diameter_change_pct
+    col_b: immediate_prox_diameter_change_pct
+    tolerance: 1.0e-6
+  - id: dup_dist_diameter_change_pct
+    col_a: dist_diameter_change_pct
+    col_b: immediate_dist_diameter_change_pct
+    tolerance: 1.0e-6
+
+formula_rules:
+  - id: area_baseline_prox
+    target: baseline_prox_area_mm2
+    formula: { kind: circle_area_from_diameter, diameter_col: baseline_prox_parent_artery_diameter_mm }
+    tolerance: 0.05
+  - id: area_postdeploy_prox
+    target: postdeploy_prox_area_mm2
+    formula: { kind: circle_area_from_diameter, diameter_col: postdeploy_prox_parent_artery_diameter_mm }
+    tolerance: 0.05
+  - id: area_baseline_dist
+    target: baseline_dist_area_mm2
+    formula: { kind: circle_area_from_diameter, diameter_col: baseline_dist_parent_artery_diameter_mm }
+    tolerance: 0.05
+  - id: area_postdeploy_dist
+    target: postdeploy_dist_area_mm2
+    formula: { kind: circle_area_from_diameter, diameter_col: postdeploy_dist_parent_artery_diameter_mm }
+    tolerance: 0.05
+  - id: diff_immediate_prox_mm
+    target: immediate_prox_diameter_change_mm
+    formula: { kind: difference, minuend: postdeploy_prox_parent_artery_diameter_mm, subtrahend: baseline_prox_parent_artery_diameter_mm }
+    tolerance: 0.05
+  - id: diff_immediate_dist_mm
+    target: immediate_dist_diameter_change_mm
+    formula: { kind: difference, minuend: postdeploy_dist_parent_artery_diameter_mm, subtrahend: baseline_dist_parent_artery_diameter_mm }
+    tolerance: 0.05
+  - id: pct_immediate_prox
+    target: immediate_prox_diameter_change_pct
+    formula: { kind: percent_change, current: postdeploy_prox_parent_artery_diameter_mm, baseline: baseline_prox_parent_artery_diameter_mm }
+    tolerance: 0.5
+  - id: pct_immediate_dist
+    target: immediate_dist_diameter_change_pct
+    formula: { kind: percent_change, current: postdeploy_dist_parent_artery_diameter_mm, baseline: baseline_dist_parent_artery_diameter_mm }
+    tolerance: 0.5
+  - id: prop_dist_area_change
+    target: dist_area_change_proportion
+    formula: { kind: proportion_change, current: postdeploy_dist_area_mm2, baseline: baseline_dist_area_mm2 }
+    tolerance: 0.05
+  - id: pct_avgs_change
+    target: avgs_change_pct
+    formula: { kind: percent_change, current: early_postop_transit_time, baseline: preop_transit_time }
+    tolerance: 0.5
+  - id: pct_longterm_avgs_change
+    target: longterm_avgs_change_pct
+    formula: { kind: percent_change, current: control_dsa_transit_time, baseline: preop_transit_time }
+    tolerance: 0.5
+    preserve_target_missing: true
+  - id: pct_followup_prox
+    target: followup_prox_diameter_change_pct
+    formula: { kind: percent_change, current: followup_prox_parent_artery_diameter_mm, baseline: baseline_prox_parent_artery_diameter_mm }
+    tolerance: 0.5
+    preserve_target_missing: true
+  - id: pct_followup_dist
+    target: followup_dist_diameter_change_pct
+    formula: { kind: percent_change, current: followup_dist_parent_artery_diameter_mm, baseline: baseline_dist_parent_artery_diameter_mm }
+    tolerance: 0.5
+    preserve_target_missing: true
+  - id: diff_postdeploy_to_followup_prox_mm
+    target: postdeploy_to_followup_prox_change_mm
+    formula: { kind: difference, minuend: followup_prox_parent_artery_diameter_mm, subtrahend: postdeploy_prox_parent_artery_diameter_mm }
+    tolerance: 0.05
+    preserve_target_missing: true
+  - id: mc_baseline_prox
+    target: mean_centered_baseline_prox_diameter_mm
+    formula: { kind: mean_centered, raw_col: baseline_prox_parent_artery_diameter_mm, center_offset: 3.8707 }
+    tolerance: 0.05
+  - id: mc_baseline_dist
+    target: mean_centered_baseline_dist_diameter_mm
+    formula: { kind: mean_centered, raw_col: baseline_dist_parent_artery_diameter_mm, center_offset: 2.96525 }
+    tolerance: 0.05
+
+mapping_rules:
+  - id: map_tx_to_tx2
+    source_col: treatment_group
+    target_col: treatment_group_2
+    allowed_map:
+      FD: [FD]
+      FDC: [FD]
+      SC: [S]
+  - id: map_tx_to_stent_type
+    source_col: treatment_group
+    target_col: stent_type
+    allowed_map:
+      FD: [FD]
+      FDC: [FD]
+      SC: [Braided, Laser-cut]
+  - id: map_stent_brand_to_type
+    source_col: stent_brand
+    target_col: stent_type
+    allowed_map:
+      Accero: [Braided]
+      Acclino: [Laser-cut]
+      Derivo 2: [FD]
+      Derivo Mini: [FD]
+      FRED: [FD]
+      FRED X: [FD]
+      LVIS EVO: [Braided]
+      Leo: [Braided]
+      Neuroform Atlas: [Laser-cut]
+      Pipeline Vantage: [FD]
+      Silk Vista: [FD]
+      Surpass Evolve: [FD]
+
+conditional_presence_rules:
+  - id: raymond_roy_sc_only
+    target_col: raymond_roy_class
+    condition_col: treatment_group
+    allowed_when_present: [SC]
+  - id: okelly_marotta_fd_or_fdc
+    target_col: okelly_marotta_grade
+    condition_col: treatment_group
+    allowed_when_present: [FD, FDC]
+
+missing_parity_rules:
+  - id: stent_2_width_length_parity
+    col_a: stent_2_width_mm
+    col_b: stent_2_length_mm
+
+conditional_equality_rules:
+  - id: followup_prox_occlusion_consistency
+    trigger_col: followup_prox_parent_artery_diameter_mm
+    trigger_value: 0.0
+    target_col: followup_prox_diameter_change_pct
+    expected_value: -100.0
+    tolerance: 0.05
+    bidirectional: true
+  - id: followup_dist_occlusion_consistency
+    trigger_col: followup_dist_parent_artery_diameter_mm
+    trigger_value: 0.0
+    target_col: followup_dist_diameter_change_pct
+    expected_value: -100.0
+    tolerance: 0.05
+    bidirectional: true
+
+soft_plausibility_rules:
+  - id: soft_aneurysm_long_gte_trans
+    col_a: aneurysm_longitudinal_diameter_mm
+    col_b: aneurysm_transverse_diameter_mm
+    operator: gte
+  - id: soft_baseline_prox_gte_dist
+    col_a: baseline_prox_parent_artery_diameter_mm
+    col_b: baseline_dist_parent_artery_diameter_mm
+    operator: gte

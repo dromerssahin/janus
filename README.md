@@ -1,4 +1,39 @@
-# Janus
+# Janus (`v0.2.0`)
+
+## Quickstart (`v0.2.0` — Zero Private Data Required)
+
+Run the complete public verification demo (fictional 200-row neurovascular cohort with `patient_id` grouping + UCI Breast Cancer public reproducible software demonstration) in a clean temporary directory:
+
+```bash
+# Build release CLI (always run cargo from repository root so .cargo/config.toml applies)
+cargo build --release --offline -p janus-cli
+
+# Single-command end-to-end public verification
+bash examples/run_public_demo.sh
+
+# Full automated Rust & Python test suites (197 Rust + 14 Python tests passing; 0 clippy warnings)
+cargo test --workspace --offline
+uv run --offline pytest tests/ -q
+
+# Optional full UCI Breast Cancer public software demonstration (3 active rules + 14-feature L2 LR utility)
+uv run --offline python examples/run_open_clinical_demo.py --output /tmp/open_clinical_manifest.json
+```
+
+See [`docs/SECURITY_THREAT_MODEL.md`](docs/SECURITY_THREAT_MODEL.md) for the formal threat model, host-level memory-protection requirements (`ulimit -c 0`, swap handling), and explicit regulatory non-claims (`zero-disk != formal DP or KVKK/GDPR/HIPAA certification`). Raw institutional datasets and institutional aggregate benchmark manifests remain under institutional governance and are **not** committed to the public repository. Public releases distribute code, coherence contracts, sanitized benchmark YAML configurations and scaling runner (`examples/benchmarks/`), the fictional neurovascular demo, the UCI Breast Cancer public software demonstration, and the public/synthetic UCI and scaling reference manifests (`examples/benchmarks/reference_manifests/`). Frozen `v0.1.0` tag resolves to commit `7015eeb` (Zenodo DOI `10.5281/zenodo.24302836`); `v0.2.0` is released at tag `v0.2.0` on branch `rev/frontiers-r1-v0.2.0` (https://github.com/dromerssahin/janus/releases/tag/v0.2.0; Zenodo concept DOI `10.5281/zenodo.24302835`).
+
+### Original Contributions vs. Integrated Existing Components (`v0.2.0`)
+
+| Layer | Janus Original Contribution | Integrated Existing Algorithm / Library |
+| :--- | :--- | :--- |
+| **Declarative Governance & Structural Missingness** | Versioned YAML coherence contracts (`coherence-contract.yaml`, `coherence_rules_v2.yaml`) distinguishing structural non-applicability from attrition without pre-imputation | `serde`, `serde_yaml` |
+| **Row-Level Coherence & Post-Derivation** | Strict schema-validating auditor (`audit-coherence`, rejecting incompatible CSVs) with `unevaluable`/`suppressed_small_cell` states and explicit derivation loss accounting (`unchanged`/`corrected`/`newly_missing`/`remained_missing`) | Standard floating-point arithmetic |
+| **Zero-Disk Execution Boundary** | Ephemeral JSON-over-`--stdio` IPC protocol, non-serializable `FittedModel`, patient-grouped in-memory outer splitting (`--patient-id-column`, `overlapping_patients = 0`), opaque patient-grouped inner tuning, and complementary `min_count_suppression = 5` masking (no pairwise denominator matrix) | OS stdin/stdout pipes, `uv`, FNV-1a/SHA-256 (`sha2`) |
+| **Multi-Axis Evaluation Suite** | Unified `benchmark-suite` orchestrating Core-32 primary fidelity, Full-50 raw vs post-derived auditing, BH-FDR, Nadeau–Bengio (2003) resampled CIs & paired contrasts, multivariable L2 LR utility, tie-aware LR/RF discriminators (with-indicator & no-indicator zero-filled vs balanced 1:1 real-vs-real null), and canonicalized Gower-1971 privacy/MIA + size-matched DCR | 1D Wasserstein, RBF MMD², Benjamini–Hochberg FDR, Gower (1971) DCR/NNDR, `statrs`, `linfa`, `ndarray` |
+| **Tabular Generator Backends** | Rust-native clinically ordered quantile-binned samplers (`forest`, `dag`, `interaction-dag`) + ablations (`marginal`, `row-bootstrap`, `bins3/6`, `ascii` order, naive & mask-reapplied imputation) | Ordered MI trees, pairwise-complete observed-only Gaussian copula (`scipy`), indicator-first observed-only CART-*Synthpop* (`scikit-learn`), `CTGAN` & `TVAE` (`ctgan 0.13.0`, `PyTorch`) |
+
+---
+
+## Original Project Overview
 
 Janus is a proposed research engine for study-agnostic synthetic clinical cohorts,
 with an initial interest in neurosurgery and retrospective studies. A generator
