@@ -5,12 +5,22 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
+OFFLINE_FLAG=""
+if [[ "${JANUS_OFFLINE:-0}" == "1" ]]; then
+  OFFLINE_FLAG="--offline"
+fi
+
+if [[ ! -x ".venv/bin/python" ]]; then
+  echo "[0/3] Synchronizing locked Python environment (.venv)..."
+  uv sync ${OFFLINE_FLAG}
+fi
+
 if [[ -x "target/release/janus-cli" ]]; then
   CLI="target/release/janus-cli"
 elif [[ -x "target/debug/janus-cli" ]]; then
   CLI="target/debug/janus-cli"
 else
-  cargo build --release --offline -p janus-cli
+  cargo build --release ${OFFLINE_FLAG} -p janus-cli
   CLI="target/release/janus-cli"
 fi
 
@@ -50,10 +60,6 @@ print(f\"  OK: {len(m['draws'])} draws, 0 ID leaks, version={m['software_version
 "
 
 echo "[3/3] Running UCI Breast Cancer public reproducible software demonstration (--quick)..."
-if [[ -x ".venv/bin/python" ]]; then
-  .venv/bin/python examples/run_open_clinical_demo.py --quick
-else
-  uv run --offline python examples/run_open_clinical_demo.py --quick
-fi
+.venv/bin/python examples/run_open_clinical_demo.py --quick
 
 echo "PUBLIC DEMO COMPLETE: all checks passed with zero files written to repository."

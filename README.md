@@ -1,25 +1,28 @@
-# Janus (`v0.2.0`)
+# Janus (`v0.2.1`)
 
-## Quickstart (`v0.2.0` — Zero Private Data Required)
+## Quickstart (`v0.2.1` — Zero Private Data Required)
 
 Run the complete public verification demo (fictional 200-row neurovascular cohort with `patient_id` grouping + UCI Breast Cancer public reproducible software demonstration) in a clean temporary directory:
 
 ```bash
-# Build release CLI (always run cargo from repository root so .cargo/config.toml applies)
-cargo build --release --offline -p janus-cli
+# Synchronize locked Python environment (append --offline only in air-gapped environments with caches)
+uv sync
 
-# Single-command end-to-end public verification
+# Build release CLI (always run cargo from repository root so .cargo/config.toml applies)
+cargo build --release -p janus-cli
+
+# Single-command end-to-end public verification (set JANUS_OFFLINE=1 for air-gapped runs)
 bash examples/run_public_demo.sh
 
 # Full automated Rust & Python test suites (197 Rust + 14 Python tests passing; 0 clippy warnings)
-cargo test --workspace --offline
-uv run --offline pytest tests/ -q
+cargo test --workspace
+uv run pytest tests/ -q
 
 # Optional full UCI Breast Cancer public software demonstration (3 active rules + 14-feature L2 LR utility)
-uv run --offline python examples/run_open_clinical_demo.py --output /tmp/open_clinical_manifest.json
+uv run python examples/run_open_clinical_demo.py --output /tmp/open_clinical_manifest.json
 ```
 
-See [`docs/SECURITY_THREAT_MODEL.md`](docs/SECURITY_THREAT_MODEL.md) for the formal threat model, host-level memory-protection requirements (`ulimit -c 0`, swap handling), and explicit regulatory non-claims (`zero-disk != formal DP or KVKK/GDPR/HIPAA certification`). Raw institutional datasets and institutional aggregate benchmark manifests remain under institutional governance and are **not** committed to the public repository. Public releases distribute code, coherence contracts, sanitized benchmark YAML configurations and scaling runner (`examples/benchmarks/`), the fictional neurovascular demo, the UCI Breast Cancer public software demonstration, and the public/synthetic UCI and scaling reference manifests (`examples/benchmarks/reference_manifests/`). Frozen `v0.1.0` tag resolves to commit `7015eeb` (Zenodo DOI `10.5281/zenodo.24302836`); `v0.2.0` is released at tag `v0.2.0` on branch `rev/frontiers-r1-v0.2.0` (https://github.com/dromerssahin/janus/releases/tag/v0.2.0; Zenodo concept DOI `10.5281/zenodo.24302835`).
+See [`docs/SECURITY_THREAT_MODEL.md`](docs/SECURITY_THREAT_MODEL.md) for the formal threat model, host-level memory-protection requirements (`ulimit -c 0`, swap handling), and explicit regulatory non-claims (`zero-disk != formal DP or KVKK/GDPR/HIPAA certification`). Raw institutional datasets and institutional aggregate benchmark manifests remain under institutional governance and are **not** committed to the public repository. Public releases distribute code, coherence contracts, sanitized benchmark YAML configurations and scaling runner (`examples/benchmarks/`), the fictional neurovascular demo, the UCI Breast Cancer public software demonstration, and the public/synthetic UCI and scaling reference manifests (`examples/benchmarks/reference_manifests/`). Frozen `v0.1.0` tag resolves to commit `7015eeb` (Zenodo DOI `10.5281/zenodo.24302836`); benchmarked `v0.2.0` release resolves to commit `5fbc5f08ede0` (Zenodo DOI `10.5281/zenodo.25733777`; all reported institutional and public benchmark manifests were generated with `v0.2.0`); current `main` branch release `v0.2.1` (https://github.com/dromerssahin/janus/releases/tag/v0.2.1; Zenodo concept DOI `10.5281/zenodo.24302835`) is a packaging/quickstart patch removing `--offline` defaults for fresh clones with zero changes to Rust or Python algorithmic source files.
 
 ### Original Contributions vs. Integrated Existing Components (`v0.2.0`)
 

@@ -186,7 +186,7 @@ privacy_config:
     assert_eq!(m["patient_grouped_split"], true);
     assert_eq!(m["uncertainty_method"], "nadeau_bengio_2003_resampled_t_ci95");
     assert_eq!(m["split_group_audits"][0]["overlapping_patients"], 0);
-    assert_eq!(m["software_version"], "0.2.0");
+    assert_eq!(m["software_version"], "0.2.1");
     let sm_val = m["summaries"][0]["dcr_closer_to_train_share_size_matched"]["mean"]
         .as_f64()
         .unwrap();
